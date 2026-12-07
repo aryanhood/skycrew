@@ -246,6 +246,13 @@ class MavsdkClient:
         except ActionError as exc:
             raise MavsdkFlightError(f"PX4 return_to_launch() failed: {exc}") from exc
 
+    def hold(self) -> None:
+        action, _, _ = self._require_connected()
+        try:
+            action.hold()
+        except ActionError as exc:
+            raise MavsdkFlightError(f"PX4 hold() failed: {exc}") from exc
+
     def landed_state(self) -> str:
         _, telemetry, _ = self._require_connected()
         state = telemetry.landed_state()

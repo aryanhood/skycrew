@@ -8,10 +8,86 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from dynamic_envelope import (
+    AirspaceConfig as DaaAirspaceConfig,
+)
+from dynamic_envelope import (
+    DronePose,
+    ObstacleTrack,
+    evaluate_envelope,
+)
+from dynamic_envelope import (
+    GeoPoint as DaaGeoPoint,
+)
+from dynamic_envelope import (
+    NoFlyZone as DaaNoFlyZone,
+)
 from pydantic import BaseModel, Field
 
-from skycrew.models import GeoPoint, MissionPlan, SafetyDecision, TelemetryState
+from skycrew.models import AirspaceConfig, GeoPoint, MissionPlan, SafetyDecision, TelemetryState
 from skycrew.sim.mavsdk_client import FlightClient
+
+
+def _to_daa_airspace(
+    home: GeoPoint,
+    airspace: AirspaceConfig | None,
+    min_battery_rth_pct: float,
+) -> DaaAirspaceConfig:
+    if airspace is None:
+        d_lat = 250.0 / 111_111.0
+        d_lon = 250.0 / (111_111.0 * 0.7)
+        perimeter = [
+            DaaGeoPoint(lat=home.lat - d_lat, lon=home.lon - d_lon),
+            DaaGeoPoint(lat=home.lat - d_lat, lon=home.lon + d_lon),
+            DaaGeoPoint(lat=home.lat + d_lat, lon=home.lon + d_lon),
+            DaaGeoPoint(lat=home.lat + d_lat, lon=home.lon - d_lon),
+        ]
+        return DaaAirspaceConfig(
+            origin=DaaGeoPoint(lat=home.lat, lon=home.lon),
+            perimeter=perimeter,
+            no_fly_zones=[],
+            max_altitude_m=120.0,
+            reserve_battery_pct=max(5.0, min(90.0, min_battery_rth_pct)),
+        )
+    return DaaAirspaceConfig(
+        origin=DaaGeoPoint(lat=airspace.home.lat, lon=airspace.home.lon),
+        perimeter=[DaaGeoPoint(lat=p.lat, lon=p.lon) for p in airspace.boundary.vertices],
+        no_fly_zones=[
+            DaaNoFlyZone(
+                nfz_id=f"nfz_{idx}",
+                name=nfz.name,
+                polygon=[DaaGeoPoint(lat=v.lat, lon=v.lon) for v in nfz.vertices],
+            )
+            for idx, nfz in enumerate(airspace.no_fly_zones)
+        ],
+        max_altitude_m=max(10.0, airspace.max_alt_m),
+        reserve_battery_pct=max(5.0, min(90.0, min_battery_rth_pct)),
+    )
+
+
+def make_simulated_obstacle_source(home: GeoPoint) -> Callable[[TelemetryState], list[ObstacleTrack]]:
+    """Return a scripted converging obstacle source labelled 'simulated' for --sim-obstacle runs."""
+
+    def _source(tel: TelemetryState) -> list[ObstacleTrack]:
+        ref_lat = tel.position.lat if tel.position else home.lat
+        ref_lon = tel.position.lon if tel.position else home.lon
+        return [
+            ObstacleTrack(
+                track_id="sim-obs-1",
+                label="simulated",
+                category="uav",
+                sensor_sources=["lidar_3d", "mmwave_radar"],
+                lat=ref_lat + 0.00012,
+                lon=ref_lon,
+                alt_m=max(5.0, tel.alt_m),
+                vx_mps=0.0,
+                vy_mps=-5.0,
+                vz_mps=0.0,
+                radius_m=5.0,
+            )
+        ]
+
+    return _source
 
 
 def _utc_now() -> str:
@@ -126,6 +202,8 @@ def execute_mission(
     *,
     human_approved: bool | None = None,
     abort_signal: Callable[[], bool] | None = None,
+    airspace: AirspaceConfig | None = None,
+    obstacle_source: Callable[[TelemetryState], list[ObstacleTrack]] | None = None,
     min_battery_rth_pct: float = 25.0,
     poll_interval_s: float = 0.5,
     mission_timeout_s: float = 180.0,
@@ -237,7 +315,9 @@ def execute_mission(
             )
         )
 
-        # 4. Monitor waypoints & watchdog Auto-RTH conditions
+        # 4. Monitor waypoints & watchdog Auto-RTH / 4D DAA conditions
+        daa_airspace = _to_daa_airspace(home, airspace, min_battery_rth_pct)
+        daa_held = False
         last_wp = -1
         deadline = time.monotonic() + mission_timeout_s
         while time.monotonic() < deadline:
@@ -255,6 +335,47 @@ def execute_mission(
             if tel.battery_pct < min_battery_rth_pct:
                 rth_reason = f"Battery dropped to {tel.battery_pct:.1f}% (< {min_battery_rth_pct:.1f}% RTH floor)"
                 break
+
+            tracks = obstacle_source(tel) if obstacle_source is not None else []
+            pose = DronePose(
+                lat=tel.position.lat,
+                lon=tel.position.lon,
+                alt_m=max(0.0, tel.alt_m),
+                battery_pct=tel.battery_pct,
+            )
+            env = evaluate_envelope(daa_airspace, pose, tracks)
+            if env.status == "AVOIDING":
+                labels = [t.label for t in env.tracks]
+                events.append(
+                    FlightEvent(
+                        timestamp=_utc_now(),
+                        stage="DAA_AVOIDING",
+                        detail=f"DAA avoiding {labels}: {env.avoidance.reason}",
+                        data={
+                            "action": env.avoidance.action,
+                            "geofence_safe": env.avoidance.geofence_safe,
+                            "battery_safe": env.avoidance.battery_safe,
+                            "obstacles": labels,
+                        },
+                    )
+                )
+                if env.avoidance.geofence_safe and env.avoidance.battery_safe:
+                    if not daa_held:
+                        hold_fn = getattr(client, "hold", None)
+                        if hold_fn is not None:
+                            hold_fn()
+                        daa_held = True
+                        events.append(
+                            FlightEvent(
+                                timestamp=_utc_now(),
+                                stage="DAA_HOLD",
+                                detail=f"Commanded hold for obstacle(s) {labels}",
+                                data={"action": env.avoidance.action, "obstacles": labels},
+                            )
+                        )
+                else:
+                    rth_reason = f"DAA unsafe avoidance for {labels}: {env.avoidance.reason}"
+                    break
 
             current, total = client.mission_progress()
             if current > last_wp:

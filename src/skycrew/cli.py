@@ -13,6 +13,7 @@ from langgraph.types import Command
 from langsmith import Client as LangSmithClient
 from langsmith import tracing_context
 
+from skycrew.agents.executor import make_simulated_obstacle_source
 from skycrew.agents.perception import PerceptionAgent
 from skycrew.agents.planner import PlannerAgent
 from skycrew.config import (
@@ -122,11 +123,13 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
             f"| battery={preflight.battery_pct:.1f}% | gps_fix={preflight.gps_fix}"
         )
 
+        obs_source = make_simulated_obstacle_source(home) if getattr(args, "sim_obstacle", False) else None
         graph = build_mission_graph(
             planner_agent=planner,
             flight_client=client,
             perception_agent=perception,
             min_battery_rth_pct=rth_floor,
+            obstacle_source=obs_source,
         )
 
         run_id = uuid.uuid4()
@@ -214,6 +217,11 @@ def main(argv: list[str] | None = None) -> int:
     m_cmd.add_argument("--decision", choices=("approve", "reject"), default=None, help="Non-interactive HITL decision")
     m_cmd.add_argument("--mission-id", default=None)
     m_cmd.add_argument("--min-battery-rth", type=float, default=None)
+    m_cmd.add_argument(
+        "--sim-obstacle",
+        action="store_true",
+        help="Inject one scripted obstacle labelled 'simulated' into the 4D DAA loop.",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "mission":

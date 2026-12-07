@@ -45,6 +45,7 @@ def build_mission_graph(
     rth_timeout_s: float = 180.0,
     log_dir: Path = Path("data/flight_logs"),
     checkpointer: Any | None = None,
+    obstacle_source: Any | None = None,
 ):
     """Compile the 4-agent LangGraph StateGraph with deterministic Safety and HITL interrupt."""
 
@@ -90,6 +91,8 @@ def build_mission_graph(
             state["plan"],
             state["safety"],
             human_approved=state.get("human_approved"),
+            airspace=state.get("airspace"),
+            obstacle_source=obstacle_source,
             min_battery_rth_pct=min_battery_rth_pct,
             poll_interval_s=poll_interval_s,
             mission_timeout_s=mission_timeout_s,

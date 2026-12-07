@@ -16,18 +16,20 @@ import time
 from pathlib import Path
 from typing import Literal, Protocol
 
+import httpx
 from google import genai
 from google.genai import types as genai_types
 from langsmith import Client as LangSmithClient
 from langsmith import traceable, tracing_context
 from PIL import Image
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from skycrew.config import (
     LlmConfig,
     TracingConfig,
     load_llm_config,
     load_tracing_config,
+    load_vision_config,
     verify_langsmith_connection,
 )
 from skycrew.rag.pinecone_store import PineconeStore, _is_retryable_error
@@ -204,6 +206,76 @@ class GeminiVisionCaller:
         raise PerceptionError(f"Gemini VLM failed after retries: {last_exc}")
 
 
+class AerialVlmOutput(BaseModel):
+    """Strict schema expected from the remote aerial-vlm /v1/analyze service."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    people_count: int = Field(..., ge=0)
+    vehicle_count: int = Field(..., ge=0)
+    two_wheeler_count: int = Field(..., ge=0)
+    total_objects: int = Field(..., ge=0)
+    lighting: Literal["bright", "darker", "uncertain"]
+
+
+class RemoteAerialVlmClient:
+    """VisionModelCaller that posts frames to an external aerial-vlm /v1/analyze service."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_s: float = 30.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        cleaned = base_url.strip().rstrip("/")
+        if not cleaned:
+            raise PerceptionError("AERIAL_VLM_URL cannot be empty.")
+        self.base_url = cleaned
+        self.timeout_s = timeout_s
+        self._http_client = http_client
+
+    def inspect_bytes(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+    ) -> tuple[str, int | None, int | None]:
+        url = f"{self.base_url}/v1/analyze"
+        files = {"file": ("frame.jpg", image_bytes, mime_type)}
+        try:
+            if self._http_client is not None:
+                resp = self._http_client.post(url, files=files, timeout=self.timeout_s)
+            else:
+                with httpx.Client(timeout=self.timeout_s) as client:
+                    resp = client.post(url, files=files)
+        except httpx.HTTPError as exc:
+            raise PerceptionError(f"AerialVLM request failed: {exc}") from exc
+
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise PerceptionError(f"AerialVLM returned HTTP {resp.status_code}: {resp.text}")
+
+        try:
+            parsed = AerialVlmOutput.model_validate_json(resp.text)
+        except (ValidationError, ValueError) as exc:
+            raise PerceptionError(f"AerialVLM returned invalid JSON (zero repair): {exc}") from exc
+
+        mapped = VisDroneInspectionOutput(
+            people_count=parsed.people_count,
+            vehicle_count=parsed.vehicle_count,
+            two_wheeler_count=parsed.two_wheeler_count,
+            total_objects=parsed.total_objects,
+            lighting=parsed.lighting,
+            scene_summary=(
+                f"AerialVLM detected {parsed.total_objects} objects "
+                f"({parsed.people_count} people, {parsed.vehicle_count} vehicles, "
+                f"{parsed.two_wheeler_count} two-wheelers) in {parsed.lighting} lighting."
+            ),
+            anomaly_detected=False,
+            recommended_action="CONTINUE",
+        )
+        return mapped.model_dump_json(), None, None
+
+
 class PerceptionAgent:
     """Inspects aerial imagery with a real VLM and optionally persists mission memory."""
 
@@ -218,8 +290,13 @@ class PerceptionAgent:
         verify_tracing: bool = False,
     ) -> None:
         if vision_caller is None:
-            cfg = llm_cfg or load_llm_config()
-            vision_caller = GeminiVisionCaller(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+            vision_cfg = load_vision_config()
+            if vision_cfg.backend == "aerial_vlm":
+                assert vision_cfg.aerial_vlm_url is not None
+                vision_caller = RemoteAerialVlmClient(base_url=vision_cfg.aerial_vlm_url)
+            else:
+                cfg = llm_cfg or load_llm_config()
+                vision_caller = GeminiVisionCaller(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
         self.vision_caller = vision_caller
         self.store = store
         self._ls_project = "skycrew"

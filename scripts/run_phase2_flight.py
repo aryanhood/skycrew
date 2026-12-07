@@ -7,7 +7,7 @@ import math
 import time
 from pathlib import Path
 
-from skycrew.agents.executor import execute_mission
+from skycrew.agents.executor import execute_mission, make_simulated_obstacle_source
 from skycrew.agents.safety import evaluate_safety
 from skycrew.config import load_executor_config
 from skycrew.models import AirspaceConfig, GeofencePolygon, GeoPoint, MissionPlan, Waypoint
@@ -36,6 +36,11 @@ def main() -> int:
         type=float,
         default=None,
         help="Simulate an operator mid-flight abort/reject N seconds after mission waypoint loop starts.",
+    )
+    parser.add_argument(
+        "--sim-obstacle",
+        action="store_true",
+        help="Inject one scripted obstacle labelled 'simulated' into the 4D DAA loop.",
     )
     args = parser.parse_args()
 
@@ -116,6 +121,8 @@ def main() -> int:
             plan,
             safety,
             abort_signal=_abort_signal if args.operator_abort_after_s is not None else None,
+            airspace=airspace,
+            obstacle_source=make_simulated_obstacle_source(home) if args.sim_obstacle else None,
             min_battery_rth_pct=rth_battery_floor,
             poll_interval_s=0.5,
             mission_timeout_s=180.0,

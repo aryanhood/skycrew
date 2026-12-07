@@ -78,6 +78,14 @@ class ApiConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class VisionConfig:
+    """Vision backend selection: Gemini API (default) or remote AerialVLM service."""
+
+    backend: Literal["gemini", "aerial_vlm"] = "gemini"
+    aerial_vlm_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SkyCrewConfig:
     """Combined validated runtime configuration for full multi-agent runs."""
 
@@ -308,6 +316,37 @@ def load_api_config(
         port = 8000
     _raise_if_errors(errors)
     return ApiConfig(api_key=api_key, host=host, port=port)
+
+
+def load_vision_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_dotenv_file: bool = True,
+) -> VisionConfig:
+    """Validate VISION_BACKEND (gemini|aerial_vlm) and AERIAL_VLM_URL when aerial_vlm is selected."""
+    source = _resolve_env(env, load_dotenv_file=load_dotenv_file)
+    errors: list[str] = []
+    backend = _get_str(source, "VISION_BACKEND", "gemini").lower()
+    if backend not in ("gemini", "aerial_vlm"):
+        errors.append(
+            f"- VISION_BACKEND: invalid value '{backend}'. Expected 'gemini' or 'aerial_vlm'."
+        )
+        _raise_if_errors(errors)
+    aerial_vlm_url = _get_str(source, "AERIAL_VLM_URL") or None
+    if backend == "aerial_vlm":
+        if not aerial_vlm_url:
+            errors.append(
+                "- AERIAL_VLM_URL: required when VISION_BACKEND=aerial_vlm (e.g. http://127.0.0.1:8080)"
+            )
+        elif not aerial_vlm_url.startswith(("http://", "https://")):
+            errors.append(
+                f"- AERIAL_VLM_URL: must start with http:// or https:// (got '{aerial_vlm_url}')"
+            )
+    _raise_if_errors(errors)
+    return VisionConfig(
+        backend=backend,  # type: ignore[arg-type]
+        aerial_vlm_url=aerial_vlm_url.rstrip("/") if aerial_vlm_url else None,
+    )
 
 
 def load_config(
