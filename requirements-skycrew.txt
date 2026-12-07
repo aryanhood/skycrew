@@ -12,4 +12,4 @@ httpx>=0.27.0
 pillow>=10.0.0
 pytest>=8.0.0
 ruff>=0.6.0
-dynamic-envelope @ git+https://github.com/aryanhood/droneoperations-agent.git@f5bd10300ec58fa2471616f6f0aee0a34ea68241
+dynamic-envelope @ git+https://github.com/aryanhood/drone-agent.git@f5bd10300ec58fa2471616f6f0aee0a34ea68241
