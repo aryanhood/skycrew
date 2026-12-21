@@ -294,7 +294,7 @@ resource "aws_ecs_task_definition" "skycrew" {
         { name = "LANGSMITH_ENDPOINT", value = "https://apac.api.smith.langchain.com" },
         { name = "LANGSMITH_PROJECT", value = "skycrew" },
         { name = "PINECONE_INDEX", value = "skycrew-sops" },
-        { name = "GEMINI_MODEL", value = "gemini-3.5-flash-lite" }
+        { name = "GEMINI_MODEL", value = "gemini-2.5-flash" }
       ]
       secrets = [
         { name = "GEMINI_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GEMINI_API_KEY::" },

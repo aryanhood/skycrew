@@ -1,8 +1,8 @@
-"""Thin FastAPI service for SkyCrew SOP RAG, async Mission Copilot, and Health/Metrics.
+"""FastAPI service for SkyCrew SOP RAG, async Mission Copilot, DAA, Sites, Exporters, Audit, and Web UI.
 
 Authentication:
-- `GET /health` is public (for ALB / ECS health checks).
-- Every other endpoint requires `X-API-Key` matching `SKYCREW_API_KEY` (fail-fast if unset).
+- `GET /health` and static Web UI routes (`/`, `/assets/*`) are public.
+- Every API endpoint requires `X-API-Key` matching `SKYCREW_API_KEY` (fail-fast if unset).
 """
 
 from __future__ import annotations
@@ -12,17 +12,21 @@ import binascii
 import contextlib
 import hmac
 import math
+import os
+import re
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from langsmith import Client as LangSmithClient
@@ -30,6 +34,7 @@ from langsmith import tracing_context
 from pydantic import BaseModel, Field
 
 from skycrew import __version__
+from skycrew.agents.executor import make_simulated_obstacle_source
 from skycrew.agents.perception import PerceptionAgent, get_process_rss_mb
 from skycrew.agents.planner import PlannerAgent
 from skycrew.agents.safety import evaluate_safety
@@ -44,12 +49,24 @@ from skycrew.config import (
     load_tracing_config,
     verify_langsmith_connection,
 )
+from skycrew.exporters import (
+    export_geojson,
+    export_mavlink_waypoints,
+    export_qgc_plan,
+    export_ros2_nav_path,
+)
 from skycrew.graph import build_mission_graph
 from skycrew.models import AirspaceConfig, GeofencePolygon, GeoPoint, TelemetryState
 from skycrew.rag.pinecone_store import PineconeStore
 from skycrew.rag.qa import RagAnswer, SopRagAssistant
 from skycrew.sim.mavsdk_client import FlightClient, MavsdkClient
+from skycrew.sites.presets import SitePreset
+from skycrew.storage import SkyCrewStore
 from skycrew.telemetry_cost import GLOBAL_COST_TRACKER
+
+MISSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$"
+_MISSION_ID_RE = re.compile(MISSION_ID_PATTERN)
+MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
 
 
 class SopQueryRequest(BaseModel):
@@ -59,18 +76,25 @@ class SopQueryRequest(BaseModel):
 
 class PlanCheckRequest(BaseModel):
     instruction: str = Field(..., min_length=3, max_length=1000)
-    mission_id: str | None = None
-    home_lat: float = Field(default=47.3977, ge=-90.0, le=90.0)
-    home_lon: float = Field(default=8.5456, ge=-180.0, le=180.0)
+    mission_id: str | None = Field(
+        default=None, min_length=2, max_length=64, pattern=MISSION_ID_PATTERN
+    )
+    site_id: str | None = None
+    home_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    home_lon: float | None = Field(default=None, ge=-180.0, le=180.0)
     battery_pct: float = Field(default=85.0, ge=0.0, le=100.0)
     wind_mps: float = Field(default=4.0, ge=0.0, le=50.0)
 
 
 class StartMissionRequest(BaseModel):
     instruction: str = Field(..., min_length=3, max_length=1000)
-    mission_id: str | None = Field(default=None, min_length=2, max_length=64)
+    mission_id: str | None = Field(
+        default=None, min_length=2, max_length=64, pattern=MISSION_ID_PATTERN
+    )
+    site_id: str | None = Field(default=None, min_length=2, max_length=64)
     image_base64: str | None = None
     min_battery_rth: float | None = Field(default=None, ge=0.0, le=100.0)
+    sim_obstacle: bool = False
 
 
 class MissionDecisionRequest(BaseModel):
@@ -84,8 +108,10 @@ class _MissionRecord:
     status: str
     created_at: str
     updated_at: str
+    site_id: str = "px4_sitl_yard"
     image_path: str = ""
     min_battery_rth: float | None = None
+    sim_obstacle: bool = False
     planner_tools: list[dict[str, Any]] | None = None
     plan: dict[str, Any] | None = None
     safety: dict[str, Any] | None = None
@@ -170,10 +196,12 @@ def _fetch_trace_url(
 def _serialize_mission(rec: _MissionRecord) -> dict[str, Any]:
     return {
         "mission_id": rec.mission_id,
+        "site_id": rec.site_id,
         "instruction": rec.instruction,
         "status": rec.status,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
+        "sim_obstacle": rec.sim_obstacle,
         "planner_tools": rec.planner_tools,
         "plan": rec.plan,
         "safety": rec.safety,
@@ -188,9 +216,20 @@ def _serialize_mission(rec: _MissionRecord) -> dict[str, Any]:
 
 
 def _decode_upload(mission_id: str, image_base64: str) -> str:
+    if not _MISSION_ID_RE.match(mission_id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid mission_id format.",
+        )
     payload = image_base64.strip()
     if payload.startswith("data:") and "," in payload:
         payload = payload.split(",", 1)[1]
+    max_encoded_chars = ((MAX_IMAGE_UPLOAD_BYTES + 2) // 3) * 4 + 64
+    if len(payload) > max_encoded_chars:
+        raise HTTPException(
+            status_code=413,
+            detail=f"image_base64 exceeds maximum allowed decoded size of {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
     try:
         raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -203,11 +242,51 @@ def _decode_upload(mission_id: str, image_base64: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="image_base64 decoded to empty bytes.",
         )
-    upload_dir = Path(tempfile.gettempdir()) / "skycrew_uploads"
+    if len(raw) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Decoded image ({len(raw)} bytes) exceeds {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+        )
+    upload_dir = (Path(tempfile.gettempdir()) / "skycrew_uploads").resolve()
     upload_dir.mkdir(parents=True, exist_ok=True)
-    out_path = upload_dir / f"{mission_id}.jpg"
+    out_path = (upload_dir / f"{mission_id}.jpg").resolve()
+    if out_path.parent != upload_dir:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid upload path.",
+        )
     out_path.write_bytes(raw)
     return str(out_path)
+
+
+def _resolve_db_path(db_path: Path | None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    env_db = os.environ.get("SKYCREW_DB_PATH", "").strip()
+    if env_db:
+        return Path(env_db)
+    return Path(tempfile.gettempdir()) / "skycrew_state.db"
+
+
+def _resolve_ui_dist_dir(ui_dist_dir: Path | None) -> Path:
+    if ui_dist_dir is not None:
+        return Path(ui_dist_dir)
+    env_ui = os.environ.get("SKYCREW_UI_DIST_DIR", "").strip()
+    if env_ui:
+        return Path(env_ui)
+    return Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _apply_safety_limits(airspace: AirspaceConfig, limits: Any) -> AirspaceConfig:
+    return airspace.model_copy(
+        update={
+            "max_alt_m": limits.max_altitude_m,
+            "high_risk_alt_m": limits.high_risk_altitude_m,
+            "min_battery_pct": limits.min_battery_pct,
+            "high_risk_battery_pct": limits.high_risk_battery_pct,
+            "max_wind_mps": limits.max_wind_mps,
+        }
+    )
 
 
 def create_app(
@@ -219,58 +298,72 @@ def create_app(
     perception_agent: Any | None = None,
     langsmith_client: LangSmithClient | None = None,
     enable_tracing: bool = True,
+    db_path: Path | None = None,
+    ui_dist_dir: Path | None = None,
 ) -> FastAPI:
     """FastAPI application factory (fails fast if SKYCREW_API_KEY is missing)."""
     resolved_key = api_key if api_key is not None else load_api_config().api_key
+    store = SkyCrewStore(_resolve_db_path(db_path))
+    resolved_ui_dir = _resolve_ui_dist_dir(ui_dist_dir)
     missions: dict[str, _MissionRecord] = {}
     missions_lock = threading.Lock()
+    singletons_lock = threading.Lock()
     px4_lock = threading.Lock()
     flight_log_dir = Path(tempfile.gettempdir()) / "skycrew_flight_logs"
     flight_log_dir.mkdir(parents=True, exist_ok=True)
 
     def _get_rag() -> SopRagAssistant:
         nonlocal rag_assistant
-        if rag_assistant is None:
-            cfg = load_config(required=("llm", "pinecone", "langsmith"))
-            llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-            rag_cfg = RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
-            tracing_cfg = TracingConfig(
-                langsmith_api_key=cfg.langsmith_api_key,
-                langsmith_project=cfg.langsmith_project,
-                langsmith_endpoint=cfg.langsmith_endpoint,
-            )
-            store = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
-            rag_assistant = SopRagAssistant(
-                store=store,
-                llm_cfg=llm_cfg,
-                tracing_cfg=tracing_cfg,
-                verify_tracing=True,
-            )
-        return rag_assistant
+        with singletons_lock:
+            if rag_assistant is None:
+                cfg = load_config(required=("llm", "pinecone", "langsmith"))
+                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
+                rag_cfg = RagConfig(
+                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
+                )
+                tracing_cfg = TracingConfig(
+                    langsmith_api_key=cfg.langsmith_api_key,
+                    langsmith_project=cfg.langsmith_project,
+                    langsmith_endpoint=cfg.langsmith_endpoint,
+                )
+                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                rag_assistant = SopRagAssistant(
+                    store=store_rag,
+                    llm_cfg=llm_cfg,
+                    tracing_cfg=tracing_cfg,
+                    verify_tracing=True,
+                )
+            return rag_assistant
 
     def _get_planner() -> PlannerAgent:
         nonlocal planner_agent
-        if planner_agent is None:
-            cfg = load_config(required=("llm", "pinecone"))
-            llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-            rag_cfg = RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
-            store = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
-            planner_agent = PlannerAgent(store=store, llm_cfg=llm_cfg)
-        return planner_agent
+        with singletons_lock:
+            if planner_agent is None:
+                cfg = load_config(required=("llm", "pinecone"))
+                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
+                rag_cfg = RagConfig(
+                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
+                )
+                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                planner_agent = PlannerAgent(store=store_rag, llm_cfg=llm_cfg)
+            return planner_agent
 
     def _get_perception(ls_client: LangSmithClient | None) -> Any:
         nonlocal perception_agent
-        if perception_agent is None:
-            cfg = load_config(required=("llm", "pinecone"))
-            llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-            rag_cfg = RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
-            store = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
-            perception_agent = PerceptionAgent(
-                store=store,
-                llm_cfg=llm_cfg,
-                langsmith_client=ls_client,
-            )
-        return perception_agent
+        with singletons_lock:
+            if perception_agent is None:
+                cfg = load_config(required=("llm", "pinecone"))
+                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
+                rag_cfg = RagConfig(
+                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
+                )
+                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                perception_agent = PerceptionAgent(
+                    store=store_rag,
+                    llm_cfg=llm_cfg,
+                    langsmith_client=ls_client,
+                )
+            return perception_agent
 
     def _get_langsmith() -> tuple[LangSmithClient | None, str]:
         if not enable_tracing:
@@ -323,6 +416,15 @@ def create_app(
         rec.langsmith_trace_url = _fetch_trace_url(ls_client, run_id, project_name)
         rec.updated_at = _utc_now_iso()
 
+    def _resolve_flight_airspace(site_id: str, home: GeoPoint, limits: Any) -> AirspaceConfig:
+        site = store.get_site(site_id) or store.get_active_site()
+        if (
+            abs(home.lat - site.airspace.home.lat) < 0.01
+            and abs(home.lon - site.airspace.home.lon) < 0.01
+        ):
+            return _apply_safety_limits(site.airspace, limits)
+        return _default_site_airspace(home, limits)
+
     def _run_mission_worker(mission_id: str) -> None:
         flight_client: FlightClient | None = None
         keep_client_open = False
@@ -332,6 +434,8 @@ def create_app(
                 instruction = rec.instruction
                 image_path = rec.image_path
                 min_battery_rth = rec.min_battery_rth
+                site_id = rec.site_id
+                sim_obstacle = rec.sim_obstacle
 
             print(f"[SkyCrew API] mission={mission_id} starting PLANNING", flush=True)
             limits = load_safety_limits()
@@ -350,7 +454,8 @@ def create_app(
                 home = flight_client.get_home()
                 preflight = flight_client.read_telemetry()
 
-            airspace = _default_site_airspace(home, limits)
+            airspace = _resolve_flight_airspace(site_id, home, limits)
+            obs_source = make_simulated_obstacle_source(home) if sim_obstacle else None
             graph = build_mission_graph(
                 planner_agent=planner,
                 flight_client=flight_client,
@@ -358,6 +463,7 @@ def create_app(
                 min_battery_rth_pct=rth_floor,
                 log_dir=flight_log_dir,
                 checkpointer=MemorySaver(),
+                obstacle_source=obs_source,
             )
             run_id = uuid.uuid4()
             graph_cfg: dict[str, Any] = {
@@ -398,6 +504,17 @@ def create_app(
                     rec.ls_client = ls_client
                     rec.ls_project = ls_project
                     rec.updated_at = _utc_now_iso()
+                    serialized = _serialize_mission(rec)
+                store.upsert_mission(serialized, site_id=site_id)
+                store.append_audit(
+                    "MISSION_AWAITING_APPROVAL",
+                    mission_id=mission_id,
+                    actor="safety_agent",
+                    detail={
+                        "risk_level": (serialized.get("safety") or {}).get("risk_level"),
+                        "reasons": (serialized.get("safety") or {}).get("high_risk_reasons", []),
+                    },
+                )
                 keep_client_open = True
                 print(
                     f"[SkyCrew API] mission={mission_id} paused at AWAITING_APPROVAL",
@@ -411,8 +528,17 @@ def create_app(
                 with missions_lock:
                     rec = missions[mission_id]
                     _apply_terminal_result(rec, result, ls_client, run_id, ls_project)
+                    serialized = _serialize_mission(rec)
+                    final_status = rec.status
+                store.upsert_mission(serialized, site_id=site_id)
+                store.append_audit(
+                    f"MISSION_{final_status}",
+                    mission_id=mission_id,
+                    actor="executor",
+                    detail={"status": final_status},
+                )
                 print(
-                    f"[SkyCrew API] mission={mission_id} finished status={rec.status}",
+                    f"[SkyCrew API] mission={mission_id} finished status={final_status}",
                     flush=True,
                 )
         except Exception as exc:
@@ -423,6 +549,15 @@ def create_app(
                 rec.status = "FAILED"
                 rec.error = err_text
                 rec.updated_at = _utc_now_iso()
+                serialized = _serialize_mission(rec)
+                site_id = rec.site_id
+            store.upsert_mission(serialized, site_id=site_id)
+            store.append_audit(
+                "MISSION_FAILED",
+                mission_id=mission_id,
+                actor="system",
+                detail={"error": err_text},
+            )
         finally:
             if flight_client is not None and not keep_client_open:
                 with contextlib.suppress(Exception):
@@ -438,6 +573,7 @@ def create_app(
                 flight_client = rec.flight_client
                 ls_client = rec.ls_client
                 ls_project = rec.ls_project
+                site_id = rec.site_id
 
             if graph is None:
                 raise RuntimeError("Missing paused graph state for mission resume.")
@@ -462,8 +598,17 @@ def create_app(
                 rec.graph = None
                 rec.graph_cfg = None
                 rec.flight_client = None
+                serialized = _serialize_mission(rec)
+                final_status = rec.status
+            store.upsert_mission(serialized, site_id=site_id)
+            store.append_audit(
+                f"MISSION_{final_status}",
+                mission_id=mission_id,
+                actor="operator" if not approved else "executor",
+                detail={"approved": approved, "status": final_status},
+            )
             print(
-                f"[SkyCrew API] mission={mission_id} resumed terminal status={rec.status}",
+                f"[SkyCrew API] mission={mission_id} resumed terminal status={final_status}",
                 flush=True,
             )
         except Exception as exc:
@@ -477,6 +622,15 @@ def create_app(
                 rec.graph_cfg = None
                 rec.flight_client = None
                 rec.updated_at = _utc_now_iso()
+                serialized = _serialize_mission(rec)
+                site_id = rec.site_id
+            store.upsert_mission(serialized, site_id=site_id)
+            store.append_audit(
+                "MISSION_FAILED",
+                mission_id=mission_id,
+                actor="system",
+                detail={"error": err_text},
+            )
         finally:
             if flight_client is not None:
                 with contextlib.suppress(Exception):
@@ -491,7 +645,24 @@ def create_app(
                 detail="Invalid or missing X-API-Key header.",
             )
 
-    app = FastAPI(title="SkyCrew Mission Copilot API", version=__version__)
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            open_clients: list[FlightClient] = []
+            with missions_lock:
+                for rec in missions.values():
+                    if rec.flight_client is not None:
+                        open_clients.append(rec.flight_client)
+                        rec.flight_client = None
+            for client in open_clients:
+                with contextlib.suppress(Exception):
+                    client.close()
+            with contextlib.suppress(Exception):
+                store.close()
+
+    app = FastAPI(title="SkyCrew Mission Control API", version=__version__, lifespan=lifespan)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -501,6 +672,10 @@ def create_app(
             "rss_mb": get_process_rss_mb(),
         }
 
+    @app.get("/auth/check", dependencies=[Depends(require_api_key)])
+    def auth_check() -> dict[str, Any]:
+        return {"authenticated": True, "version": __version__}
+
     @app.post("/sops/query", response_model=RagAnswer, dependencies=[Depends(require_api_key)])
     def query_sops(req: SopQueryRequest) -> RagAnswer:
         return _get_rag().ask(req.query, top_k=req.top_k)
@@ -508,27 +683,37 @@ def create_app(
     @app.post("/missions/plan-and-check", dependencies=[Depends(require_api_key)])
     def plan_and_check(req: PlanCheckRequest) -> dict[str, Any]:
         limits = load_safety_limits()
-        home = GeoPoint(lat=req.home_lat, lon=req.home_lon)
-        boundary = GeofencePolygon(
-            name="Operations Yard",
-            vertices=[
-                _offset_point(home, -250.0, -250.0),
-                _offset_point(home, -250.0, 250.0),
-                _offset_point(home, 250.0, 250.0),
-                _offset_point(home, 250.0, -250.0),
-            ],
-        )
-        airspace = AirspaceConfig(
-            site_name="API Site",
-            home=home,
-            boundary=boundary,
-            no_fly_zones=[],
-            max_alt_m=limits.max_altitude_m,
-            high_risk_alt_m=limits.high_risk_altitude_m,
-            min_battery_pct=limits.min_battery_pct,
-            high_risk_battery_pct=limits.high_risk_battery_pct,
-            max_wind_mps=limits.max_wind_mps,
-        )
+        if req.site_id is not None:
+            site = store.get_site(req.site_id)
+            if site is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Site '{req.site_id}' not found.",
+                )
+            airspace = _apply_safety_limits(site.airspace, limits)
+            home = airspace.home
+            site_id = site.site_id
+        else:
+            active_site = store.get_active_site()
+            if req.home_lat is None and req.home_lon is None:
+                airspace = _apply_safety_limits(active_site.airspace, limits)
+                home = airspace.home
+                site_id = active_site.site_id
+            else:
+                home = GeoPoint(
+                    lat=req.home_lat if req.home_lat is not None else active_site.airspace.home.lat,
+                    lon=req.home_lon if req.home_lon is not None else active_site.airspace.home.lon,
+                )
+                if (
+                    abs(home.lat - active_site.airspace.home.lat) < 0.01
+                    and abs(home.lon - active_site.airspace.home.lon) < 0.01
+                ):
+                    airspace = _apply_safety_limits(active_site.airspace, limits)
+                    site_id = active_site.site_id
+                else:
+                    airspace = _default_site_airspace(home, limits)
+                    site_id = active_site.site_id
+
         telemetry = TelemetryState(
             position=home,
             alt_m=0.0,
@@ -544,12 +729,33 @@ def create_app(
             home=home,
         )
         safety = evaluate_safety(plan, telemetry, airspace)
+        store.append_audit(
+            "PLAN_CHECKED",
+            mission_id=mission_id,
+            actor="planner",
+            detail={"site_id": site_id, "risk_level": safety.risk_level},
+        )
         return {
             "mission_id": mission_id,
+            "site_id": site_id,
             "planner_tools": tool_events,
             "plan": plan.model_dump(),
             "safety": safety.model_dump(),
         }
+
+    @app.get("/missions", dependencies=[Depends(require_api_key)])
+    def list_missions(
+        limit: int = Query(default=50, ge=1, le=200),
+        site_id: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        persisted = {m["mission_id"]: m for m in store.list_missions(limit=limit, site_id=site_id)}
+        with missions_lock:
+            for rec in missions.values():
+                if site_id and rec.site_id != site_id:
+                    continue
+                persisted[rec.mission_id] = _serialize_mission(rec)
+        ordered = sorted(persisted.values(), key=lambda m: str(m.get("created_at", "")), reverse=True)
+        return ordered[:limit]
 
     @app.post(
         "/missions",
@@ -557,6 +763,16 @@ def create_app(
         dependencies=[Depends(require_api_key)],
     )
     def start_mission(req: StartMissionRequest) -> dict[str, Any]:
+        if req.site_id is not None:
+            site = store.get_site(req.site_id)
+            if site is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Site '{req.site_id}' not found.",
+                )
+        else:
+            site = store.get_active_site()
+
         mission_id = req.mission_id or f"msn-{uuid.uuid4().hex[:8]}"
         image_path = _decode_upload(mission_id, req.image_base64) if req.image_base64 is not None else ""
         now = _utc_now_iso()
@@ -566,15 +782,31 @@ def create_app(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Mission '{mission_id}' already exists.",
                 )
-            missions[mission_id] = _MissionRecord(
+            rec = _MissionRecord(
                 mission_id=mission_id,
+                site_id=site.site_id,
                 instruction=req.instruction,
                 status="PLANNING",
                 created_at=now,
                 updated_at=now,
                 image_path=image_path,
                 min_battery_rth=req.min_battery_rth,
+                sim_obstacle=req.sim_obstacle,
             )
+            missions[mission_id] = rec
+            serialized = _serialize_mission(rec)
+
+        store.upsert_mission(serialized, site_id=site.site_id)
+        store.append_audit(
+            "MISSION_STARTED",
+            mission_id=mission_id,
+            actor="operator",
+            detail={
+                "site_id": site.site_id,
+                "instruction": req.instruction,
+                "sim_obstacle": req.sim_obstacle,
+            },
+        )
         worker = threading.Thread(
             target=_run_mission_worker,
             args=(mission_id,),
@@ -592,12 +824,15 @@ def create_app(
     def get_mission_status(mission_id: str) -> dict[str, Any]:
         with missions_lock:
             rec = missions.get(mission_id)
-            if rec is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Mission '{mission_id}' not found.",
-                )
-            return _serialize_mission(rec)
+            if rec is not None:
+                return _serialize_mission(rec)
+        persisted = store.get_mission(mission_id)
+        if persisted is not None:
+            return persisted
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Mission '{mission_id}' not found.",
+        )
 
     @app.post(
         "/missions/{mission_id}/decision",
@@ -621,6 +856,15 @@ def create_app(
             rec.human_approved = req.approved
             rec.status = next_status
             rec.updated_at = _utc_now_iso()
+            serialized = _serialize_mission(rec)
+            site_id = rec.site_id
+        store.upsert_mission(serialized, site_id=site_id)
+        store.append_audit(
+            "MISSION_DECISION",
+            mission_id=mission_id,
+            actor="operator",
+            detail={"approved": req.approved, "next_status": next_status},
+        )
         worker = threading.Thread(
             target=_resume_mission_worker,
             args=(mission_id, req.approved),
@@ -635,11 +879,117 @@ def create_app(
             "poll_url": f"/missions/{mission_id}",
         }
 
+    @app.get("/missions/{mission_id}/export/{fmt}", dependencies=[Depends(require_api_key)])
+    def export_mission(mission_id: str, fmt: str) -> Any:
+        with missions_lock:
+            rec = missions.get(mission_id)
+            mission_data = _serialize_mission(rec) if rec is not None else store.get_mission(mission_id)
+        if mission_data is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Mission '{mission_id}' not found.",
+            )
+        site_id = str(mission_data.get("site_id") or "px4_sitl_yard")
+        site = store.get_site(site_id) or store.get_active_site()
+        norm_fmt = fmt.lower()
+        if norm_fmt == "qgc":
+            return export_qgc_plan(mission_data, site.airspace)
+        if norm_fmt == "wpl":
+            return PlainTextResponse(
+                content=export_mavlink_waypoints(mission_data, site.airspace),
+                media_type="text/plain; charset=utf-8",
+            )
+        if norm_fmt == "geojson":
+            return export_geojson(site.airspace, mission_data)
+        if norm_fmt == "ros2":
+            return export_ros2_nav_path(mission_data, site.airspace)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported export format '{fmt}'. Expected qgc, wpl, geojson, or ros2.",
+        )
+
+    # ── Sites & Geofences ──────────────────────────────────────────────────
+
+    @app.get("/sites", dependencies=[Depends(require_api_key)])
+    def list_sites() -> list[dict[str, Any]]:
+        return [s.model_dump() for s in store.list_sites()]
+
+    @app.post("/sites", dependencies=[Depends(require_api_key)])
+    def save_site(site: SitePreset) -> dict[str, Any]:
+        saved = store.save_site(site)
+        store.append_audit(
+            "SITE_SAVED",
+            actor="operator",
+            detail={"site_id": saved.site_id, "name": saved.name},
+        )
+        return saved.model_dump()
+
+    @app.post("/sites/{site_id}/activate", dependencies=[Depends(require_api_key)])
+    def activate_site(site_id: str) -> dict[str, Any]:
+        try:
+            activated = store.activate_site(site_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        store.append_audit(
+            "SITE_ACTIVATED",
+            actor="operator",
+            detail={"site_id": activated.site_id, "name": activated.name},
+        )
+        return activated.model_dump()
+
+    @app.post("/sites/{site_id}/nfz", dependencies=[Depends(require_api_key)])
+    def add_site_nfz(site_id: str, nfz: GeofencePolygon) -> dict[str, Any]:
+        try:
+            updated = store.add_nfz(site_id, nfz)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        store.append_audit(
+            "NFZ_ADDED",
+            actor="operator",
+            detail={"site_id": site_id, "nfz_name": nfz.name},
+        )
+        return updated.model_dump()
+
+    @app.delete("/sites/{site_id}/nfz/{nfz_name}", dependencies=[Depends(require_api_key)])
+    def delete_site_nfz(site_id: str, nfz_name: str) -> dict[str, Any]:
+        try:
+            updated = store.remove_nfz(site_id, nfz_name)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        store.append_audit(
+            "NFZ_REMOVED",
+            actor="operator",
+            detail={"site_id": site_id, "nfz_name": nfz_name},
+        )
+        return updated.model_dump()
+
+    # ── Tamper-Evident Audit Ledger ────────────────────────────────────────
+
+    @app.get("/audit/ledger", dependencies=[Depends(require_api_key)])
+    def get_audit_ledger(limit: int = Query(default=100, ge=1, le=500)) -> list[dict[str, Any]]:
+        return store.list_audit_ledger(limit=limit)
+
+    @app.get("/audit/verify", dependencies=[Depends(require_api_key)])
+    def verify_audit() -> dict[str, Any]:
+        return store.verify_audit_chain()
+
     @app.get("/metrics", dependencies=[Depends(require_api_key)])
     def metrics() -> dict[str, Any]:
         return {
             "rss_mb": get_process_rss_mb(),
             **GLOBAL_COST_TRACKER.snapshot(),
         }
+
+    # ── Built React Mission Control Web UI (public static assets) ──────────
+
+    index_html = resolved_ui_dir / "index.html"
+    if resolved_ui_dir.is_dir() and index_html.is_file():
+        assets_dir = resolved_ui_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="skycrew-ui-assets")
+
+        @app.get("/", include_in_schema=False)
+        def serve_ui() -> FileResponse:
+            return FileResponse(index_html)
 
     return app

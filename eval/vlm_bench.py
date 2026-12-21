@@ -19,7 +19,7 @@ from skycrew.agents.perception import (
     PerceptionResult,
     get_process_rss_mb,
 )
-from skycrew.config import load_llm_config
+from skycrew.config import load_llm_config, load_vision_config
 
 SLICES = ("bright_sparse", "bright_crowded", "darker_sparse", "darker_crowded")
 
@@ -91,7 +91,13 @@ def score_vlm_sample(item: dict[str, Any], result: PerceptionResult) -> dict[str
     return row
 
 
-def summarize_vlm_rows(rows: list[dict[str, Any]], *, client_rss_mb: float, manifest: dict[str, Any]) -> dict[str, Any]:
+def summarize_vlm_rows(
+    rows: list[dict[str, Any]],
+    *,
+    client_rss_mb: float,
+    manifest: dict[str, Any],
+    inference_location: str = "remote (Google Gemini API); RAM measured is local Python client + Pillow image preprocessing only.",
+) -> dict[str, Any]:
     """Compute overall + per-slice accuracy, bias, latency, and invalid-JSON metrics."""
     def _agg(subset: list[dict[str, Any]]) -> dict[str, Any]:
         total = len(subset)
@@ -127,7 +133,7 @@ def summarize_vlm_rows(rows: list[dict[str, Any]], *, client_rss_mb: float, mani
         for sl in SLICES
     }
     return {
-        "inference_location": "remote (Google Gemini API); RAM measured is local Python client + Pillow image preprocessing only.",
+        "inference_location": inference_location,
         "dataset_license": manifest.get("license", "CC BY-NC-SA 3.0"),
         "download_size_mb": manifest.get("download_size_mb"),
         "resize_max_dim": manifest.get("resize_max_dim", 1024),
@@ -158,18 +164,33 @@ def main() -> int:
     parser.add_argument("--delay-s", type=float, default=4.0)
     args = parser.parse_args()
 
-    cfg = load_llm_config()
+    vision_cfg = load_vision_config()
+    if vision_cfg.backend == "aerial_vlm":
+        llm_cfg = None
+        model_label = f"aerial_vlm ({vision_cfg.aerial_vlm_url})"
+        inference_note = (
+            f"remote (AerialVLM at {vision_cfg.aerial_vlm_url}); "
+            "RAM measured is local Python client + Pillow image preprocessing only."
+        )
+    else:
+        llm_cfg = load_llm_config()
+        model_label = llm_cfg.gemini_model
+        inference_note = (
+            "remote (Google Gemini API); "
+            "RAM measured is local Python client + Pillow image preprocessing only."
+        )
+
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     images_dir = Path(manifest["images_dir"])
     items: list[dict[str, Any]] = manifest["images"]
 
     print(
-        f"[SkyCrew VLM Bench] Model={cfg.gemini_model} | Images={len(items)} "
+        f"[SkyCrew VLM Bench] Backend={vision_cfg.backend} | Model={model_label} | Images={len(items)} "
         f"| License={manifest['license']} | ResizeMax={manifest['resize_max_dim']}px"
     )
-    print("[SkyCrew VLM Bench] Inference runs remotely on Google Gemini API; RSS reflects local client only.")
+    print(f"[SkyCrew VLM Bench] {inference_note}")
 
-    agent = PerceptionAgent(llm_cfg=cfg, verify_tracing=False)
+    agent = PerceptionAgent(llm_cfg=llm_cfg, verify_tracing=False)
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
     done = _load_checkpoint(args.checkpoint)
     print(f"[SkyCrew VLM Bench] Resuming with {len(done)}/{len(items)} already checkpointed.")
@@ -205,7 +226,12 @@ def main() -> int:
 
     ordered = [done[item["image_name"]] for item in items]
     rss_mb = get_process_rss_mb()
-    summary = summarize_vlm_rows(ordered, client_rss_mb=rss_mb, manifest=manifest)
+    summary = summarize_vlm_rows(
+        ordered,
+        client_rss_mb=rss_mb,
+        manifest=manifest,
+        inference_location=inference_note,
+    )
 
     # Pick 3 representative sample cases across slices
     samples: list[dict[str, Any]] = []

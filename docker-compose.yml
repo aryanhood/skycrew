@@ -7,6 +7,12 @@ services:
     environment:
       - PX4_SIM_MODEL=sihsim_quadx
       - PX4_NET_INTERFACE=eth0
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q px4 /proc/1/cmdline"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - skycrew-net
     mem_limit: 512m
@@ -17,12 +23,17 @@ services:
       dockerfile: Dockerfile
     container_name: skycrew-app
     depends_on:
-      - px4
+      px4:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       - MAVSDK_ADDRESS=udpout://px4:14580
       - SKYCREW_API_KEY=${SKYCREW_API_KEY:-skycrew-local-compose-key}
+      - SKYCREW_DB_PATH=${SKYCREW_DB_PATH:-/app/data/flight_logs/skycrew.db}
+      - VISION_BACKEND=${VISION_BACKEND:-gemini}
+      - AERIAL_VLM_URL=${AERIAL_VLM_URL:-}
+      - AERIAL_VLM_API_KEY=${AERIAL_VLM_API_KEY:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

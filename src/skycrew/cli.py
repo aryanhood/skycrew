@@ -91,9 +91,11 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
     )
     verify_langsmith_connection(tracing_cfg)
 
-    image_path = Path(args.image)
-    if not image_path.exists():
-        raise FileNotFoundError(f"Inspection image not found: {image_path}")
+    image_path: Path | None = None
+    if args.image:
+        image_path = Path(args.image)
+        if not image_path.exists():
+            raise FileNotFoundError(f"Inspection image not found: {image_path}")
 
     ls_client = LangSmithClient(
         api_key=tracing_cfg.langsmith_api_key,
@@ -104,7 +106,11 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
 
     store = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
     planner = PlannerAgent(store=store, llm_cfg=llm_cfg)
-    perception = PerceptionAgent(store=store, llm_cfg=llm_cfg, langsmith_client=ls_client)
+    perception = (
+        PerceptionAgent(store=store, llm_cfg=llm_cfg, langsmith_client=ls_client)
+        if image_path is not None
+        else None
+    )
 
     mission_id = args.mission_id or f"msn-{uuid.uuid4().hex[:8]}"
     rth_floor = (
@@ -139,22 +145,22 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
             "run_name": f"skycrew_mission_{mission_id}",
         }
 
+        state_input: dict[str, Any] = {
+            "mission_id": mission_id,
+            "instruction": args.instruction,
+            "airspace": airspace,
+            "preflight": preflight,
+        }
+        if image_path is not None:
+            state_input["image_path"] = str(image_path)
+
         with tracing_context(
             client=ls_client,
             project_name=cfg.langsmith_project,
             enabled=True,
             tags=[f"mission:{mission_id}"],
         ):
-            result = graph.invoke(
-                {
-                    "mission_id": mission_id,
-                    "instruction": args.instruction,
-                    "image_path": str(image_path),
-                    "airspace": airspace,
-                    "preflight": preflight,
-                },
-                config=graph_cfg,
-            )
+            result = graph.invoke(state_input, config=graph_cfg)
 
             if "__interrupt__" in result:
                 payload = result["__interrupt__"][0].value
@@ -213,7 +219,12 @@ def main(argv: list[str] | None = None) -> int:
 
     m_cmd = sub.add_parser("mission", help="Plan, safety-check, approve, fly in PX4 SITL, and inspect.")
     m_cmd.add_argument("instruction", help="Plain-English mission instruction")
-    m_cmd.add_argument("--image", required=True, help="Path to aerial inspection image (e.g. VisDrone frame)")
+    m_cmd.add_argument(
+        "--image",
+        required=False,
+        default=None,
+        help="Optional path to aerial inspection image (e.g. VisDrone frame)",
+    )
     m_cmd.add_argument("--decision", choices=("approve", "reject"), default=None, help="Non-interactive HITL decision")
     m_cmd.add_argument("--mission-id", default=None)
     m_cmd.add_argument("--min-battery-rth", type=float, default=None)

@@ -20,12 +20,31 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-skycrew.txt
+          pip install "pytest>=8.0" "ruff>=0.8"
+      - name: Verify package installation and CLI entry point
+        run: |
+          pip install --no-deps .
+          skycrew --help
       - name: Lint with Ruff
         run: ruff check src/skycrew tests/skycrew eval scripts
       - name: Run SkyCrew pytest suite
         env:
           PYTHONPATH: "src:."
         run: pytest tests/skycrew -v
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+      - name: Install and build SkyCrew Mission Control UI
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
 
   docker-build-check:
     runs-on: ubuntu-latest
@@ -34,4 +53,4 @@ jobs:
       - name: Build SkyCrew Docker image and verify .dockerignore
         run: |
           docker build -t skycrew:ci .
-          docker run --rm --entrypoint sh skycrew:ci -c "test ! -e /app/.env && test ! -d /app/data && test ! -d /app/.venv && test ! -d /app/infra"
+          docker run --rm --entrypoint sh skycrew:ci -c "test ! -e /app/.env && test ! -d /app/data && test ! -d /app/.venv && test ! -d /app/infra && test -f /app/frontend/dist/index.html && test -d /app/knowledge/sops"

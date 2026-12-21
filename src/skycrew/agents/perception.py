@@ -63,7 +63,7 @@ class VisDroneInspectionOutput(BaseModel):
     lighting: Literal["bright", "darker", "uncertain"]
     scene_summary: str = Field(..., min_length=3)
     anomaly_detected: bool
-    recommended_action: Literal["CONTINUE", "INVESTIGATE", "ALERT_OPERATOR"]
+    recommended_action: Literal["CONTINUE", "INVESTIGATE", "INSPECT_AND_HOLD", "ALERT_OPERATOR"]
 
 
 class PerceptionResult(BaseModel):
@@ -207,9 +207,9 @@ class GeminiVisionCaller:
 
 
 class AerialVlmOutput(BaseModel):
-    """Strict schema expected from the remote aerial-vlm /v1/analyze service."""
+    """Schema expected from the remote aerial-vlm /v1/analyze service (ignores extra metadata)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     people_count: int = Field(..., ge=0)
     vehicle_count: int = Field(..., ge=0)
@@ -225,6 +225,7 @@ class RemoteAerialVlmClient:
         self,
         base_url: str,
         *,
+        api_key: str | None = None,
         timeout_s: float = 30.0,
         http_client: httpx.Client | None = None,
     ) -> None:
@@ -232,6 +233,7 @@ class RemoteAerialVlmClient:
         if not cleaned:
             raise PerceptionError("AERIAL_VLM_URL cannot be empty.")
         self.base_url = cleaned
+        self.api_key = api_key.strip() if api_key and api_key.strip() else None
         self.timeout_s = timeout_s
         self._http_client = http_client
 
@@ -242,23 +244,40 @@ class RemoteAerialVlmClient:
     ) -> tuple[str, int | None, int | None]:
         url = f"{self.base_url}/v1/analyze"
         files = {"file": ("frame.jpg", image_bytes, mime_type)}
+        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        t0 = time.perf_counter()
         try:
             if self._http_client is not None:
-                resp = self._http_client.post(url, files=files, timeout=self.timeout_s)
+                resp = self._http_client.post(
+                    url, files=files, headers=headers, timeout=self.timeout_s
+                )
             else:
                 with httpx.Client(timeout=self.timeout_s) as client:
-                    resp = client.post(url, files=files)
+                    resp = client.post(url, files=files, headers=headers)
         except httpx.HTTPError as exc:
             raise PerceptionError(f"AerialVLM request failed: {exc}") from exc
 
+        latency_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code < 200 or resp.status_code >= 300:
             raise PerceptionError(f"AerialVLM returned HTTP {resp.status_code}: {resp.text}")
 
+        log_llm_usage(
+            component="perception_aerial_vlm",
+            model="aerial_vlm",
+            input_tokens=0,
+            output_tokens=0,
+            latency_ms=latency_ms,
+        )
+
         try:
             parsed = AerialVlmOutput.model_validate_json(resp.text)
-        except (ValidationError, ValueError) as exc:
-            raise PerceptionError(f"AerialVLM returned invalid JSON (zero repair): {exc}") from exc
+        except (ValidationError, ValueError):
+            return resp.text, None, None
 
+        anomaly_detected = parsed.total_objects >= 40
+        recommended_action: Literal["CONTINUE", "INSPECT_AND_HOLD"] = (
+            "INSPECT_AND_HOLD" if anomaly_detected else "CONTINUE"
+        )
         mapped = VisDroneInspectionOutput(
             people_count=parsed.people_count,
             vehicle_count=parsed.vehicle_count,
@@ -270,8 +289,8 @@ class RemoteAerialVlmClient:
                 f"({parsed.people_count} people, {parsed.vehicle_count} vehicles, "
                 f"{parsed.two_wheeler_count} two-wheelers) in {parsed.lighting} lighting."
             ),
-            anomaly_detected=False,
-            recommended_action="CONTINUE",
+            anomaly_detected=anomaly_detected,
+            recommended_action=recommended_action,
         )
         return mapped.model_dump_json(), None, None
 
@@ -293,7 +312,10 @@ class PerceptionAgent:
             vision_cfg = load_vision_config()
             if vision_cfg.backend == "aerial_vlm":
                 assert vision_cfg.aerial_vlm_url is not None
-                vision_caller = RemoteAerialVlmClient(base_url=vision_cfg.aerial_vlm_url)
+                vision_caller = RemoteAerialVlmClient(
+                    base_url=vision_cfg.aerial_vlm_url,
+                    api_key=vision_cfg.aerial_vlm_api_key,
+                )
             else:
                 cfg = llm_cfg or load_llm_config()
                 vision_caller = GeminiVisionCaller(api_key=cfg.gemini_api_key, model=cfg.gemini_model)

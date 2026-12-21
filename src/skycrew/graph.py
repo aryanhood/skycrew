@@ -38,7 +38,7 @@ def build_mission_graph(
     *,
     planner_agent: PlannerAgent,
     flight_client: FlightClient,
-    perception_agent: PerceptionAgent,
+    perception_agent: PerceptionAgent | None = None,
     min_battery_rth_pct: float = 30.0,
     poll_interval_s: float = 0.5,
     mission_timeout_s: float = 240.0,
@@ -105,11 +105,12 @@ def build_mission_graph(
         flight_log = state["flight_log"]
         if flight_log.status != "COMPLETED":
             return END
-        if state.get("image_path"):
+        if state.get("image_path") and perception_agent is not None:
             return "perception"
         return END
 
     def perception_node(state: SkyCrewState) -> dict[str, Any]:
+        assert perception_agent is not None
         res = perception_agent.inspect_image(
             Path(state["image_path"]),
             mission_id=state["mission_id"],

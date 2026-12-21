@@ -45,6 +45,10 @@ class FlightClient(Protocol):
 
     def is_mission_finished(self) -> bool: ...
 
+    def hold(self) -> None: ...
+
+    def start_mission(self) -> None: ...
+
     def return_to_launch(self) -> None: ...
 
     def landed_state(self) -> str: ...
@@ -252,6 +256,13 @@ class MavsdkClient:
             action.hold()
         except ActionError as exc:
             raise MavsdkFlightError(f"PX4 hold() failed: {exc}") from exc
+
+    def start_mission(self) -> None:
+        _, _, mission = self._require_connected()
+        try:
+            mission.start_mission()
+        except MissionError as exc:
+            raise MavsdkFlightError(f"PX4 start_mission() failed: {exc}") from exc
 
     def landed_state(self) -> str:
         _, telemetry, _ = self._require_connected()

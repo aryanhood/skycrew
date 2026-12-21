@@ -89,7 +89,7 @@ def test_token_cost_tracker_and_estimate() -> None:
     tracker = TokenCostTracker()
     entry = tracker.record(
         component="rag_qa",
-        model="gemini-3.5-flash-lite",
+        model="gemini-2.5-flash",
         input_tokens=1_000_000,
         output_tokens=1_000_000,
         latency_ms=250.0,
@@ -297,7 +297,6 @@ class _FakeFlightClient:
             gps_fix=True,
             link_ok=True,
             armed=self.armed,
-            in_air=self.in_air,
         )
 
     def arm(self) -> None:
@@ -318,6 +317,12 @@ class _FakeFlightClient:
 
     def is_mission_finished(self) -> bool:
         return True
+
+    def hold(self) -> None:
+        self.hold_calls = getattr(self, "hold_calls", 0) + 1
+
+    def start_mission(self) -> None:
+        self.resume_calls = getattr(self, "resume_calls", 0) + 1
 
     def return_to_launch(self) -> None:
         self.rtl_called = True
@@ -432,3 +437,171 @@ def test_async_mission_approve_and_reject_lifecycle() -> None:
     assert done_rej["status"] == "REJECTED_HITL"
     assert created_clients[1].armed_called is False
     assert created_clients[1].closed is True
+
+
+def test_mission_id_path_traversal_rejected_with_422(tmp_path: Path) -> None:
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakePlanner(),
+        flight_client_factory=_FakeFlightClient,
+        enable_tracing=False,
+        db_path=tmp_path / "sec.db",
+    )
+    client = TestClient(app)
+    headers = {"X-API-Key": "unit-test-secret"}
+
+    for bad_id in ("../escape", "a/b", ".hidden", "-leading", "bad id"):
+        r1 = client.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": bad_id, "instruction": "Inspect yard"},
+        )
+        assert r1.status_code == 422, f"Expected 422 for mission_id={bad_id!r}, got {r1.status_code}"
+
+        r2 = client.post(
+            "/missions/plan-and-check",
+            headers=headers,
+            json={"mission_id": bad_id, "instruction": "Inspect yard"},
+        )
+        assert r2.status_code == 422
+
+
+def test_oversized_image_upload_rejected_with_413(tmp_path: Path) -> None:
+    import base64
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakePlanner(),
+        flight_client_factory=_FakeFlightClient,
+        enable_tracing=False,
+        db_path=tmp_path / "size.db",
+    )
+    client = TestClient(app)
+    headers = {"X-API-Key": "unit-test-secret"}
+
+    # 15 MiB + 1 KiB decoded bytes -> HTTP 413
+    oversized_b64 = base64.b64encode(b"x" * (15 * 1024 * 1024 + 1024)).decode("ascii")
+    resp = client.post(
+        "/missions",
+        headers=headers,
+        json={
+            "mission_id": "msn-too-big",
+            "instruction": "Inspect yard",
+            "image_base64": oversized_b64,
+        },
+    )
+    assert resp.status_code == 413
+
+
+def test_plan_and_check_uses_active_site_nfz_when_site_id_omitted(tmp_path: Path) -> None:
+    """Omitting site_id must still enforce the active site's real No-Fly Zones."""
+
+    class _NfzIntrudingPlanner:
+        def plan_mission(self, *, mission_id: str, instruction: str, home: GeoPoint):
+            from skycrew.models import MissionPlan
+            from skycrew.sites.presets import offset_point
+
+            # Place waypoint right inside px4_sitl_yard's South-West Substation NFZ (-125m N, -125m E)
+            pt = offset_point(home, -125.0, -125.0)
+            return (
+                MissionPlan(
+                    mission_id=mission_id,
+                    instruction=instruction,
+                    waypoints=[Waypoint(lat=pt.lat, lon=pt.lon, alt_m=35.0)],
+                    sop_citations=["SOP-001"],
+                ),
+                [],
+            )
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_NfzIntrudingPlanner(),
+        enable_tracing=False,
+        db_path=tmp_path / "nfz.db",
+    )
+    client = TestClient(app)
+    headers = {"X-API-Key": "unit-test-secret"}
+    resp = client.post(
+        "/missions/plan-and-check",
+        headers=headers,
+        json={"instruction": "Fly over south-west substation"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["site_id"] == "px4_sitl_yard"
+    assert body["safety"]["approved_to_fly"] is False
+    assert body["safety"]["risk_level"] == "BLOCKED"
+    assert any("NFZ" in r or "No-Fly" in r for r in body["safety"]["blocking_reasons"])
+
+
+def test_sim_obstacle_flag_wires_daa_obstacle_source_in_api(tmp_path: Path) -> None:
+    created_clients: list[_FakeFlightClient] = []
+
+    def _make_client() -> _FakeFlightClient:
+        c = _FakeFlightClient()
+        created_clients.append(c)
+        return c
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakePlanner(),
+        flight_client_factory=_make_client,
+        enable_tracing=False,
+        db_path=tmp_path / "sim_obs.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    client = TestClient(app)
+
+    start = client.post(
+        "/missions",
+        headers=headers,
+        json={
+            "mission_id": "msn-sim-obs",
+            "instruction": "Inspect north yard",
+            "sim_obstacle": True,
+        },
+    )
+    assert start.status_code == 202
+    done = _poll_until(client, headers, "msn-sim-obs", {"COMPLETED", "AUTO_RTH_TRIGGERED", "FAILED"})
+    assert done["status"] == "COMPLETED"
+    assert done["sim_obstacle"] is True
+    stages = [e["stage"] for e in done["flight_log"]["events"]]
+    assert "DAA_AVOIDING" in stages
+    assert "DAA_HOLD" in stages
+    assert getattr(created_clients[0], "hold_calls", 0) == 1
+
+
+def test_lifespan_shutdown_closes_open_hitl_flight_client(tmp_path: Path) -> None:
+    created_clients: list[_FakeFlightClient] = []
+
+    def _make_client() -> _FakeFlightClient:
+        c = _FakeFlightClient()
+        created_clients.append(c)
+        return c
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakeHighRiskPlanner(),
+        flight_client_factory=_make_client,
+        enable_tracing=False,
+        db_path=tmp_path / "shutdown.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    with TestClient(app) as client:
+        start = client.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": "msn-paused-shutdown", "instruction": "Inspect at 85m"},
+        )
+        assert start.status_code == 202
+        paused = _poll_until(client, headers, "msn-paused-shutdown", {"AWAITING_APPROVAL", "FAILED"})
+        assert paused["status"] == "AWAITING_APPROVAL"
+        assert created_clients[0].closed is False
+    # After exiting TestClient context (lifespan shutdown), open flight client must be closed
+    assert created_clients[0].closed is True
+

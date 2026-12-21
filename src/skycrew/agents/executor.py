@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -27,6 +29,37 @@ from pydantic import BaseModel, Field
 from skycrew.models import AirspaceConfig, GeoPoint, MissionPlan, SafetyDecision, TelemetryState
 from skycrew.sim.mavsdk_client import FlightClient
 
+_EARTH_RADIUS_M = 6_371_000.0
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _sanitize_mission_id(mission_id: str) -> str:
+    cleaned = _SAFE_FILENAME_RE.sub("_", mission_id).lstrip("._-")
+    return (cleaned or "mission")[:64]
+
+
+def estimate_kinematics(
+    prev_tel: TelemetryState | None,
+    curr_tel: TelemetryState,
+    dt_s: float,
+    prev_heading_deg: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Estimate ENU velocity (vx=East, vy=North, vz=Up) in m/s and heading_deg from consecutive telemetry."""
+    if prev_tel is None or dt_s < 1e-3:
+        return 0.0, 0.0, 0.0, prev_heading_deg
+    cos_lat = math.cos(math.radians(prev_tel.position.lat))
+    east_m = math.radians(curr_tel.position.lon - prev_tel.position.lon) * cos_lat * _EARTH_RADIUS_M
+    north_m = math.radians(curr_tel.position.lat - prev_tel.position.lat) * _EARTH_RADIUS_M
+    up_m = curr_tel.alt_m - prev_tel.alt_m
+    vx = east_m / dt_s
+    vy = north_m / dt_s
+    vz = up_m / dt_s
+    horiz_speed = math.hypot(vx, vy)
+    heading_deg = (
+        math.degrees(math.atan2(vx, vy)) % 360.0 if horiz_speed > 0.25 else prev_heading_deg
+    )
+    return round(vx, 3), round(vy, 3), round(vz, 3), round(heading_deg, 2)
+
 
 def _to_daa_airspace(
     home: GeoPoint,
@@ -34,8 +67,9 @@ def _to_daa_airspace(
     min_battery_rth_pct: float,
 ) -> DaaAirspaceConfig:
     if airspace is None:
+        cos_lat = max(1e-6, math.cos(math.radians(home.lat)))
         d_lat = 250.0 / 111_111.0
-        d_lon = 250.0 / (111_111.0 * 0.7)
+        d_lon = 250.0 / (111_111.0 * cos_lat)
         perimeter = [
             DaaGeoPoint(lat=home.lat - d_lat, lon=home.lon - d_lon),
             DaaGeoPoint(lat=home.lat - d_lat, lon=home.lon + d_lon),
@@ -60,7 +94,7 @@ def _to_daa_airspace(
             )
             for idx, nfz in enumerate(airspace.no_fly_zones)
         ],
-        max_altitude_m=max(10.0, airspace.max_alt_m),
+        max_altitude_m=airspace.max_alt_m,
         reserve_battery_pct=max(5.0, min(90.0, min_battery_rth_pct)),
     )
 
@@ -129,7 +163,11 @@ class FlightLog(BaseModel):
 
 def _write_log(log: FlightLog, log_dir: Path) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
-    out_path = log_dir / f"{log.mission_id}.json"
+    resolved_dir = log_dir.resolve()
+    safe_id = _sanitize_mission_id(log.mission_id)
+    out_path = (resolved_dir / f"{safe_id}.json").resolve()
+    if out_path.parent != resolved_dir:
+        raise ValueError(f"Refusing to write flight log outside {resolved_dir}: {out_path}")
     out_path.write_text(log.model_dump_json(indent=2), encoding="utf-8")
     return out_path
 
@@ -319,12 +357,23 @@ def execute_mission(
         daa_airspace = _to_daa_airspace(home, airspace, min_battery_rth_pct)
         daa_held = False
         last_wp = -1
+        prev_tel: TelemetryState | None = None
+        prev_ts: float | None = None
+        heading_deg = 0.0
         deadline = time.monotonic() + mission_timeout_s
         while time.monotonic() < deadline:
             tel = client.read_telemetry()
+            now_ts = time.monotonic()
             samples.append(tel)
             max_alt_m = max(max_alt_m, tel.alt_m)
             end_battery = tel.battery_pct
+
+            dt_s = (now_ts - prev_ts) if prev_ts is not None else 0.0
+            vx_mps, vy_mps, vz_mps, heading_deg = estimate_kinematics(
+                prev_tel, tel, dt_s, prev_heading_deg=heading_deg
+            )
+            prev_tel = tel
+            prev_ts = now_ts
 
             if abort_signal is not None and abort_signal():
                 rth_reason = "Operator aborted/rejected mission mid-flight"
@@ -341,6 +390,10 @@ def execute_mission(
                 lat=tel.position.lat,
                 lon=tel.position.lon,
                 alt_m=max(0.0, tel.alt_m),
+                heading_deg=heading_deg,
+                vx_mps=vx_mps,
+                vy_mps=vy_mps,
+                vz_mps=vz_mps,
                 battery_pct=tel.battery_pct,
             )
             env = evaluate_envelope(daa_airspace, pose, tracks)
@@ -362,8 +415,30 @@ def execute_mission(
                 if env.avoidance.geofence_safe and env.avoidance.battery_safe:
                     if not daa_held:
                         hold_fn = getattr(client, "hold", None)
-                        if hold_fn is not None:
+                        if hold_fn is None:
+                            events.append(
+                                FlightEvent(
+                                    timestamp=_utc_now(),
+                                    stage="DAA_HOLD_FAILED",
+                                    detail=f"Flight client does not implement hold() for {labels}",
+                                    data={"obstacles": labels},
+                                )
+                            )
+                            rth_reason = f"DAA hold unavailable for {labels}: client lacks hold()"
+                            break
+                        try:
                             hold_fn()
+                        except Exception as hold_exc:
+                            events.append(
+                                FlightEvent(
+                                    timestamp=_utc_now(),
+                                    stage="DAA_HOLD_FAILED",
+                                    detail=f"hold() failed for {labels}: {hold_exc}",
+                                    data={"obstacles": labels, "error": str(hold_exc)},
+                                )
+                            )
+                            rth_reason = f"DAA hold failed for {labels}: {hold_exc}"
+                            break
                         daa_held = True
                         events.append(
                             FlightEvent(
@@ -376,6 +451,40 @@ def execute_mission(
                 else:
                     rth_reason = f"DAA unsafe avoidance for {labels}: {env.avoidance.reason}"
                     break
+            elif daa_held and env.status == "CLEAR":
+                start_fn = getattr(client, "start_mission", None)
+                if start_fn is None:
+                    events.append(
+                        FlightEvent(
+                            timestamp=_utc_now(),
+                            stage="DAA_RESUME_FAILED",
+                            detail="Flight client does not implement start_mission() to resume after DAA hold",
+                        )
+                    )
+                    rth_reason = "DAA resume unavailable: client lacks start_mission()"
+                    break
+                try:
+                    start_fn()
+                except Exception as resume_exc:
+                    events.append(
+                        FlightEvent(
+                            timestamp=_utc_now(),
+                            stage="DAA_RESUME_FAILED",
+                            detail=f"start_mission() failed on DAA resume: {resume_exc}",
+                            data={"error": str(resume_exc)},
+                        )
+                    )
+                    rth_reason = f"DAA resume failed: {resume_exc}"
+                    break
+                daa_held = False
+                events.append(
+                    FlightEvent(
+                        timestamp=_utc_now(),
+                        stage="DAA_RESUMED",
+                        detail="Envelope clear; resumed autonomous mission after DAA hold",
+                        data={"lat": tel.position.lat, "lon": tel.position.lon, "alt_m": tel.alt_m},
+                    )
+                )
 
             current, total = client.mission_progress()
             if current > last_wp:

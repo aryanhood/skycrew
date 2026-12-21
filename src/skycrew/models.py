@@ -85,15 +85,3 @@ class SafetyDecision(BaseModel):
     checks: list[SafetyCheckItem] = Field(default_factory=list)
     blocking_reasons: list[str] = Field(default_factory=list)
     high_risk_reasons: list[str] = Field(default_factory=list)
-
-
-class PerceptionFinding(BaseModel):
-    """Structured VLM output from aerial image inspection."""
-
-    image_name: str
-    summary: str
-    detected_objects: list[str] = Field(default_factory=list)
-    anomaly_detected: bool = False
-    severity: Literal["NONE", "LOW", "MEDIUM", "HIGH"] = "NONE"
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    recommended_action: str = "CONTINUE"

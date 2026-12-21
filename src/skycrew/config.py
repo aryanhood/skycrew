@@ -83,6 +83,7 @@ class VisionConfig:
 
     backend: Literal["gemini", "aerial_vlm"] = "gemini"
     aerial_vlm_url: str | None = None
+    aerial_vlm_api_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +334,7 @@ def load_vision_config(
         )
         _raise_if_errors(errors)
     aerial_vlm_url = _get_str(source, "AERIAL_VLM_URL") or None
+    aerial_vlm_api_key = _get_str(source, "AERIAL_VLM_API_KEY") or None
     if backend == "aerial_vlm":
         if not aerial_vlm_url:
             errors.append(
@@ -346,6 +348,7 @@ def load_vision_config(
     return VisionConfig(
         backend=backend,  # type: ignore[arg-type]
         aerial_vlm_url=aerial_vlm_url.rstrip("/") if aerial_vlm_url else None,
+        aerial_vlm_api_key=aerial_vlm_api_key,
     )
 
 
