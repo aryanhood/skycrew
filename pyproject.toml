@@ -23,7 +23,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "httpx>=0.27.0",
     "pillow>=10.0.0",
-    "dynamic-envelope @ https://github.com/aryanhood/drone-agent/archive/3ffa738d79a05b16e44c4709e22b21c8fd11d82b.tar.gz",
+    "dynamic-envelope @ https://github.com/aryanhood/drone-agent/archive/2011e4d78d91975e642a8ba02c3d62589c676ec2.tar.gz",
 ]
 
 [project.optional-dependencies]

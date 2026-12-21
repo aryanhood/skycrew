@@ -39,7 +39,9 @@ class FlightClient(Protocol):
 
     def takeoff(self, alt_m: float, timeout_s: float = 45.0) -> None: ...
 
-    def upload_and_start_mission(self, waypoints: list[Waypoint]) -> None: ...
+    def upload_and_start_mission(
+        self, waypoints: list[Waypoint], *, capture_photos: bool = False
+    ) -> None: ...
 
     def mission_progress(self) -> tuple[int, int]: ...
 
@@ -48,6 +50,8 @@ class FlightClient(Protocol):
     def hold(self) -> None: ...
 
     def start_mission(self) -> None: ...
+
+    def goto_location(self, lat: float, lon: float, alt_m: float) -> None: ...
 
     def return_to_launch(self) -> None: ...
 
@@ -61,16 +65,23 @@ class FlightClient(Protocol):
 class MavsdkClient:
     """Synchronous MAVSDK 4.3.0 wrapper communicating directly with PX4 SITL."""
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, *, wind_mps: float | None = None) -> None:
         if not address or not address.strip():
             raise MavsdkFlightError("MAVSDK address cannot be empty.")
         self.address = address.strip()
+        self._wind_mps_override: float | None = wind_mps
         self._cfg: Configuration | None = None
         self._sdk: Mavsdk | None = None
         self._system = None
         self._action: Action | None = None
         self._telemetry: Telemetry | None = None
         self._mission: Mission | None = None
+
+    def set_wind_override(self, wind_mps: float | None) -> None:
+        """Set or clear an external anemometer/METAR wind speed override (m/s)."""
+        if wind_mps is not None and wind_mps < 0.0:
+            raise ValueError("wind_mps override cannot be negative.")
+        self._wind_mps_override = wind_mps
 
     def _require_connected(self) -> tuple[Action, Telemetry, Mission]:
         if self._action is None or self._telemetry is None or self._mission is None or self._system is None:
@@ -126,7 +137,7 @@ class MavsdkClient:
             f"{ready_timeout_s:.1f}s. Last health={last_health}"
         )
 
-    def read_telemetry(self) -> TelemetryState:
+    def read_telemetry(self, *, wind_mps: float | None = None) -> TelemetryState:
         _, telemetry, _ = self._require_connected()
         pos = telemetry.position()
         bat = telemetry.battery()
@@ -152,11 +163,16 @@ class MavsdkClient:
             FixType.RTK_FLOAT,
             FixType.RTK_FIXED,
         )
+        effective_wind = (
+            wind_mps
+            if wind_mps is not None
+            else (self._wind_mps_override if self._wind_mps_override is not None else 0.0)
+        )
         return TelemetryState(
             position=GeoPoint(lat=float(pos.latitude_deg), lon=float(pos.longitude_deg)),
             alt_m=round(rel_alt, 3),
             battery_pct=round(bat_pct, 2),
-            wind_mps=0.0,
+            wind_mps=max(0.0, round(float(effective_wind), 2)),
             gps_fix=gps_fix,
             link_ok=connected,
             armed=armed,
@@ -203,10 +219,21 @@ class MavsdkClient:
             f"PX4 takeoff did not reach {target:.1f}m / HOLD within {timeout_s:.1f}s."
         )
 
-    def upload_and_start_mission(self, waypoints: list[Waypoint]) -> None:
+    def upload_mission(
+        self,
+        waypoints: list[Waypoint],
+        *,
+        capture_photos: bool = False,
+    ) -> None:
+        """Clear and upload a waypoint mission to PX4, optionally triggering photos per waypoint."""
         _, _, mission = self._require_connected()
         if not waypoints:
             raise MavsdkFlightError("Cannot upload empty waypoint list to PX4.")
+        cam_action = (
+            MissionItem.CameraAction.TAKE_PHOTO
+            if capture_photos
+            else MissionItem.CameraAction.NONE
+        )
         try:
             mission.clear_mission()
             items = [
@@ -217,13 +244,25 @@ class MavsdkClient:
                     speed_m_s=wp.speed_mps,
                     is_fly_through=False,
                     acceptance_radius_m=3.0,
-                    camera_action=MissionItem.CameraAction.NONE,
+                    camera_action=cam_action,
                     vehicle_action=MissionItem.VehicleAction.NONE,
                 )
                 for wp in waypoints
             ]
             mission.set_return_to_launch_after_mission(False)
             mission.upload_mission(MavMissionPlan(items))
+        except MissionError as exc:
+            raise MavsdkFlightError(f"PX4 mission upload failed: {exc}") from exc
+
+    def upload_and_start_mission(
+        self,
+        waypoints: list[Waypoint],
+        *,
+        capture_photos: bool = False,
+    ) -> None:
+        _, _, mission = self._require_connected()
+        self.upload_mission(waypoints, capture_photos=capture_photos)
+        try:
             # Allow PX4 navigator to finish asynchronous mission feasibility check before switching to Mission mode
             time.sleep(1.0)
             try:
@@ -232,7 +271,32 @@ class MavsdkClient:
                 time.sleep(1.0)
                 mission.start_mission()
         except MissionError as exc:
-            raise MavsdkFlightError(f"PX4 mission upload/start failed: {exc}") from exc
+            raise MavsdkFlightError(f"PX4 mission start failed: {exc}") from exc
+
+    def goto_location(
+        self,
+        lat: float,
+        lon: float,
+        alt_m: float,
+        yaw_deg: float = float("nan"),
+    ) -> None:
+        """Command the autopilot to fly to a target WGS-84 location at relative `alt_m` AGL."""
+        action, telemetry, _ = self._require_connected()
+        home = telemetry.home()
+        base_alt_m = 0.0
+        if not math.isnan(home.absolute_altitude_m):
+            base_alt_m = float(home.absolute_altitude_m)
+        else:
+            pos = telemetry.position()
+            if not math.isnan(pos.absolute_altitude_m) and not math.isnan(pos.relative_altitude_m):
+                base_alt_m = float(pos.absolute_altitude_m - pos.relative_altitude_m)
+        abs_alt = base_alt_m + float(alt_m)
+        try:
+            action.goto_location(float(lat), float(lon), abs_alt, float(yaw_deg))
+        except ActionError as exc:
+            raise MavsdkFlightError(
+                f"PX4 goto_location({lat:.6f}, {lon:.6f}, {alt_m:.1f}m) failed: {exc}"
+            ) from exc
 
     def mission_progress(self) -> tuple[int, int]:
         _, _, mission = self._require_connected()

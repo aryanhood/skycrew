@@ -1,11 +1,15 @@
-"""Standards-compliant SkyCrew mission exporters: QGC .plan, MAVLink WPL 110, GeoJSON & ROS 2 Path."""
+"""Standards-compliant SkyCrew mission exporters: QGC .plan, MAVLink WPL 110, GeoJSON, ROS 2 Path & DJI WPML .kmz."""
 
 from __future__ import annotations
 
+import io
 import math
+import time
+import zipfile
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
-from skycrew.models import AirspaceConfig, GeoPoint
+from skycrew.models import AirspaceConfig, GeoPoint, LatLon, MissionPlan
 
 
 def _latlon_to_enu(point: GeoPoint, origin: GeoPoint) -> tuple[float, float]:
@@ -286,3 +290,227 @@ def export_ros2_nav_path(mission: dict[str, Any], airspace: AirspaceConfig) -> d
         "origin_wgs84": {"lat": airspace.home.lat, "lon": airspace.home.lon},
         "poses": poses,
     }
+
+
+def _haversine_m(a: LatLon, b: LatLon) -> float:
+    earth_r = 6_371_000.0
+    lat1 = math.radians(a.lat)
+    lat2 = math.radians(b.lat)
+    dlat = lat2 - lat1
+    dlon = math.radians(b.lon - a.lon)
+    h = math.sin(dlat / 2.0) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2.0) ** 2
+    return 2.0 * earth_r * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _wpml_mission_config_xml(
+    cruise_speed_mps: float,
+    home: LatLon | None,
+) -> str:
+    ref_point_xml = ""
+    if home is not None:
+        ref_point_xml = (
+            f"\n      <wpml:takeOffRefPoint>{home.lat:.7f},{home.lon:.7f},0.00</wpml:takeOffRefPoint>"
+        )
+    return (
+        "    <wpml:missionConfig>\n"
+        "      <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>\n"
+        "      <wpml:finishAction>goHome</wpml:finishAction>\n"
+        "      <wpml:exitOnRCLost>executeLostAction</wpml:exitOnRCLost>\n"
+        "      <wpml:executeRCLostAction>goBack</wpml:executeRCLostAction>\n"
+        "      <wpml:takeOffSecurityHeight>20.0</wpml:takeOffSecurityHeight>\n"
+        f"      <wpml:globalTransitionalSpeed>{cruise_speed_mps:.2f}</wpml:globalTransitionalSpeed>\n"
+        "      <wpml:droneInfo>\n"
+        "        <wpml:droneEnumValue>77</wpml:droneEnumValue>\n"
+        "        <wpml:droneSubEnumValue>0</wpml:droneSubEnumValue>\n"
+        "      </wpml:droneInfo>\n"
+        "      <wpml:payloadInfo>\n"
+        "        <wpml:payloadEnumValue>53</wpml:payloadEnumValue>\n"
+        "        <wpml:payloadSubEnumValue>0</wpml:payloadSubEnumValue>\n"
+        "        <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>\n"
+        "      </wpml:payloadInfo>"
+        f"{ref_point_xml}\n"
+        "    </wpml:missionConfig>"
+    )
+
+
+def _wpml_action_group_xml(
+    wp_index: int,
+    gimbal_pitch_deg: float,
+    take_photo: bool,
+) -> str:
+    actions: list[str] = [
+        (
+            "          <wpml:action>\n"
+            "            <wpml:actionId>0</wpml:actionId>\n"
+            "            <wpml:actionActuatorFunc>gimbalRotate</wpml:actionActuatorFunc>\n"
+            "            <wpml:actionActuatorFuncParam>\n"
+            "              <wpml:gimbalHeadingYawBase>aircraft</wpml:gimbalHeadingYawBase>\n"
+            "              <wpml:gimbalRotateMode>absoluteAngle</wpml:gimbalRotateMode>\n"
+            "              <wpml:gimbalPitchRotateEnable>1</wpml:gimbalPitchRotateEnable>\n"
+            f"              <wpml:gimbalPitchRotateAngle>{gimbal_pitch_deg:.1f}</wpml:gimbalPitchRotateAngle>\n"
+            "              <wpml:gimbalRollRotateEnable>0</wpml:gimbalRollRotateEnable>\n"
+            "              <wpml:gimbalYawRotateEnable>0</wpml:gimbalYawRotateEnable>\n"
+            "              <wpml:gimbalRotateTimeEnable>0</wpml:gimbalRotateTimeEnable>\n"
+            "              <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>\n"
+            "            </wpml:actionActuatorFuncParam>\n"
+            "          </wpml:action>"
+        )
+    ]
+    if take_photo:
+        actions.append(
+            "          <wpml:action>\n"
+            "            <wpml:actionId>1</wpml:actionId>\n"
+            "            <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>\n"
+            "            <wpml:actionActuatorFuncParam>\n"
+            "              <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>\n"
+            "              <wpml:useGlobalPayloadLensIndex>1</wpml:useGlobalPayloadLensIndex>\n"
+            "            </wpml:actionActuatorFuncParam>\n"
+            "          </wpml:action>"
+        )
+    joined_actions = "\n".join(actions)
+    return (
+        "        <wpml:actionGroup>\n"
+        f"          <wpml:actionGroupId>{wp_index}</wpml:actionGroupId>\n"
+        f"          <wpml:actionGroupStartIndex>{wp_index}</wpml:actionGroupStartIndex>\n"
+        f"          <wpml:actionGroupEndIndex>{wp_index}</wpml:actionGroupEndIndex>\n"
+        "          <wpml:actionGroupMode>sequence</wpml:actionGroupMode>\n"
+        "          <wpml:actionTrigger>\n"
+        "            <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>\n"
+        "          </wpml:actionTrigger>\n"
+        f"{joined_actions}\n"
+        "        </wpml:actionGroup>"
+    )
+
+
+def export_dji_wpml_kmz(
+    plan: MissionPlan,
+    *,
+    home: LatLon | None = None,
+    cruise_speed_mps: float = 5.0,
+    gimbal_pitch_deg: float = -90.0,
+    take_photo_at_waypoints: bool = True,
+) -> bytes:
+    """Export a MissionPlan as an in-memory DJI WPML 1.0.2 `.kmz` ZIP archive.
+
+    Produces `wpmz/template.kml` and `wpmz/waylines.wpml` compatible with
+    DJI Pilot 2, FlightHub 2, and DJI Dock 2/3 mission import.
+    """
+    now_ms = int(time.time() * 1000)
+    safe_mission_id = xml_escape(plan.mission_id)
+    default_alt = float(plan.waypoints[0].alt_m) if plan.waypoints else 25.0
+    effective_cruise = max(0.5, float(cruise_speed_mps))
+
+    total_distance_m = 0.0
+    if plan.waypoints:
+        path_pts: list[LatLon] = []
+        if home is not None:
+            path_pts.append(home)
+        path_pts.extend(plan.waypoints)
+        if home is not None:
+            path_pts.append(home)
+        for idx in range(len(path_pts) - 1):
+            total_distance_m += _haversine_m(path_pts[idx], path_pts[idx + 1])
+    est_duration_s = (
+        total_distance_m / effective_cruise + len(plan.waypoints) * (2.0 if take_photo_at_waypoints else 0.5)
+    )
+
+    mission_cfg_xml = _wpml_mission_config_xml(effective_cruise, home)
+
+    template_placemarks: list[str] = []
+    wayline_placemarks: list[str] = []
+    for idx, wp in enumerate(plan.waypoints):
+        wp_speed = float(wp.speed_mps) if wp.speed_mps > 0 else effective_cruise
+        action_group_xml = _wpml_action_group_xml(
+            idx,
+            gimbal_pitch_deg=gimbal_pitch_deg,
+            take_photo=take_photo_at_waypoints,
+        )
+        template_placemarks.append(
+            "      <Placemark>\n"
+            "        <Point>\n"
+            f"          <coordinates>{wp.lon:.7f},{wp.lat:.7f}</coordinates>\n"
+            "        </Point>\n"
+            f"        <wpml:index>{idx}</wpml:index>\n"
+            f"        <wpml:ellipsoidHeight>{wp.alt_m:.2f}</wpml:ellipsoidHeight>\n"
+            f"        <wpml:height>{wp.alt_m:.2f}</wpml:height>\n"
+            "        <wpml:useGlobalHeight>0</wpml:useGlobalHeight>\n"
+            "        <wpml:useGlobalSpeed>0</wpml:useGlobalSpeed>\n"
+            f"        <wpml:waypointSpeed>{wp_speed:.2f}</wpml:waypointSpeed>\n"
+            f"        <wpml:gimbalPitchAngle>{gimbal_pitch_deg:.1f}</wpml:gimbalPitchAngle>\n"
+            f"{action_group_xml}\n"
+            "      </Placemark>"
+        )
+        wayline_placemarks.append(
+            "      <Placemark>\n"
+            "        <Point>\n"
+            f"          <coordinates>{wp.lon:.7f},{wp.lat:.7f}</coordinates>\n"
+            "        </Point>\n"
+            f"        <wpml:index>{idx}</wpml:index>\n"
+            f"        <wpml:executeHeight>{wp.alt_m:.2f}</wpml:executeHeight>\n"
+            f"        <wpml:waypointSpeed>{wp_speed:.2f}</wpml:waypointSpeed>\n"
+            "        <wpml:waypointHeadingParam>\n"
+            "          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>\n"
+            "          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>\n"
+            "          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>\n"
+            "        </wpml:waypointHeadingParam>\n"
+            "        <wpml:waypointTurnParam>\n"
+            "          <wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>\n"
+            "          <wpml:waypointTurnDampingDist>0.0</wpml:waypointTurnDampingDist>\n"
+            "        </wpml:waypointTurnParam>\n"
+            "        <wpml:useStraightLine>1</wpml:useStraightLine>\n"
+            f"{action_group_xml}\n"
+            "      </Placemark>"
+        )
+
+    template_pm_block = ("\n" + "\n".join(template_placemarks)) if template_placemarks else ""
+    wayline_pm_block = ("\n" + "\n".join(wayline_placemarks)) if wayline_placemarks else ""
+
+    template_kml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">\n'
+        "  <Document>\n"
+        f"    <name>{safe_mission_id}</name>\n"
+        "    <wpml:author>SkyCrew</wpml:author>\n"
+        f"    <wpml:createTime>{now_ms}</wpml:createTime>\n"
+        f"    <wpml:updateTime>{now_ms}</wpml:updateTime>\n"
+        f"{mission_cfg_xml}\n"
+        "    <Folder>\n"
+        "      <wpml:templateType>waypoint</wpml:templateType>\n"
+        "      <wpml:templateId>0</wpml:templateId>\n"
+        "      <wpml:waylineCoordinateSysParam>\n"
+        "        <wpml:coordinateMode>WGS84</wpml:coordinateMode>\n"
+        "        <wpml:heightMode>relativeToStartPoint</wpml:heightMode>\n"
+        "      </wpml:waylineCoordinateSysParam>\n"
+        f"      <wpml:autoFlightSpeed>{effective_cruise:.2f}</wpml:autoFlightSpeed>\n"
+        f"      <wpml:globalHeight>{default_alt:.2f}</wpml:globalHeight>\n"
+        "      <wpml:gimbalPitchMode>usePointSetting</wpml:gimbalPitchMode>"
+        f"{template_pm_block}\n"
+        "    </Folder>\n"
+        "  </Document>\n"
+        "</kml>\n"
+    )
+
+    waylines_wpml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">\n'
+        "  <Document>\n"
+        f"    <name>{safe_mission_id}</name>\n"
+        f"{mission_cfg_xml}\n"
+        "    <Folder>\n"
+        "      <wpml:templateId>0</wpml:templateId>\n"
+        "      <wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>\n"
+        "      <wpml:waylineId>0</wpml:waylineId>\n"
+        f"      <wpml:distance>{total_distance_m:.2f}</wpml:distance>\n"
+        f"      <wpml:duration>{est_duration_s:.2f}</wpml:duration>\n"
+        f"      <wpml:autoFlightSpeed>{effective_cruise:.2f}</wpml:autoFlightSpeed>"
+        f"{wayline_pm_block}\n"
+        "    </Folder>\n"
+        "  </Document>\n"
+        "</kml>\n"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("wpmz/template.kml", template_kml.encode("utf-8"))
+        zf.writestr("wpmz/waylines.wpml", waylines_wpml.encode("utf-8"))
+    return buf.getvalue()

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from langsmith import Client as LangSmithClient
@@ -48,13 +48,21 @@ from skycrew.config import (
     verify_langsmith_connection,
 )
 from skycrew.exporters import (
+    export_dji_wpml_kmz,
     export_geojson,
     export_mavlink_waypoints,
     export_qgc_plan,
     export_ros2_nav_path,
 )
 from skycrew.graph import build_mission_graph
-from skycrew.models import AirspaceConfig, GeofencePolygon, GeoPoint, TelemetryState
+from skycrew.models import (
+    AirspaceConfig,
+    GeofencePolygon,
+    GeoPoint,
+    MissionPlan,
+    TelemetryState,
+    Waypoint,
+)
 from skycrew.rag.local_store import SopStore, build_sop_store
 from skycrew.rag.qa import RagAnswer, SopRagAssistant
 from skycrew.sim.mavsdk_client import FlightClient, MavsdkClient
@@ -902,9 +910,30 @@ def create_app(
             return export_geojson(site.airspace, mission_data)
         if norm_fmt == "ros2":
             return export_ros2_nav_path(mission_data, site.airspace)
+        if norm_fmt in ("kmz", "wpml"):
+            plan_dict = mission_data.get("plan") or {}
+            waypoints = [Waypoint.model_validate(wp) for wp in (plan_dict.get("waypoints") or [])]
+            mission_plan = MissionPlan(
+                mission_id=str(
+                    plan_dict.get("mission_id") or mission_data.get("mission_id") or mission_id
+                ),
+                instruction=str(
+                    plan_dict.get("instruction") or mission_data.get("instruction") or ""
+                ),
+                waypoints=waypoints,
+                sop_citations=list(plan_dict.get("sop_citations") or []),
+                rationale=str(plan_dict.get("rationale") or ""),
+            )
+            kmz_bytes = export_dji_wpml_kmz(mission_plan, home=site.airspace.home)
+            safe_filename = re.sub(r"[^A-Za-z0-9_-]", "_", mission_id) or "mission"
+            return Response(
+                content=kmz_bytes,
+                media_type="application/vnd.google-earth.kmz",
+                headers={"Content-Disposition": f'attachment; filename="{safe_filename}.kmz"'},
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported export format '{fmt}'. Expected qgc, wpl, geojson, or ros2.",
+            detail=f"Unsupported export format '{fmt}'. Expected qgc, wpl, geojson, ros2, kmz, or wpml.",
         )
 
     # ── Sites & Geofences ──────────────────────────────────────────────────

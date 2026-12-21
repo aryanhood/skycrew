@@ -55,7 +55,7 @@ def test_store_sites_missions_and_tamper_evident_audit(tmp_path: Path) -> None:
     store = SkyCrewStore(db_file)
 
     sites = store.list_sites()
-    assert len(sites) == 4
+    assert len(sites) == 5
     assert store.get_active_site().site_id == "px4_sitl_yard"
 
     activated = store.activate_site("rotterdam_refinery")
@@ -199,7 +199,7 @@ def test_api_sites_audit_exports_and_root_descriptor(tmp_path: Path) -> None:
 
     # Site management
     sites = client.get("/sites", headers=headers).json()
-    assert len(sites) == 4
+    assert len(sites) == 5
     act = client.post("/sites/mojave_solar/activate", headers=headers)
     assert act.status_code == 200
     assert act.json()["is_active"] is True

@@ -26,7 +26,15 @@ from dynamic_envelope import (
 )
 from pydantic import BaseModel, Field
 
-from skycrew.models import AirspaceConfig, GeoPoint, MissionPlan, SafetyDecision, TelemetryState
+from skycrew.agents.safety import haversine_m
+from skycrew.models import (
+    AirspaceConfig,
+    GeoPoint,
+    LatLon,
+    MissionPlan,
+    SafetyDecision,
+    TelemetryState,
+)
 from skycrew.sim.mavsdk_client import FlightClient
 
 _EARTH_RADIUS_M = 6_371_000.0
@@ -124,6 +132,28 @@ def make_simulated_obstacle_source(home: GeoPoint) -> Callable[[TelemetryState],
     return _source
 
 
+def estimate_mission_timeout_s(
+    plan: MissionPlan,
+    home: LatLon,
+    cruise_speed_mps: float = 5.0,
+    min_timeout_s: float = 120.0,
+    *,
+    landing_target: LatLon | None = None,
+) -> float:
+    """Estimate a realistic mission watchdog timeout (seconds) from route geometry and speed."""
+    effective_speed = max(0.5, float(cruise_speed_mps))
+    if not plan.waypoints:
+        return max(min_timeout_s, 120.0)
+    end_point = landing_target if landing_target is not None else home
+    path: list[LatLon] = [home, *plan.waypoints, end_point]
+    total_distance_m = sum(haversine_m(path[i], path[i + 1]) for i in range(len(path) - 1))
+    transit_s = total_distance_m / effective_speed
+    waypoint_overhead_s = len(plan.waypoints) * 8.0
+    takeoff_and_buffer_s = 45.0
+    estimated_s = (transit_s + waypoint_overhead_s) * 1.5 + takeoff_and_buffer_s
+    return round(max(float(min_timeout_s), estimated_s), 1)
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
@@ -154,6 +184,7 @@ class FlightLog(BaseModel):
     ended_at: str
     home: GeoPoint | None = None
     waypoints_count: int
+    completed_waypoint_idx: int | None = None
     max_alt_m: float = 0.0
     start_battery_pct: float | None = None
     end_battery_pct: float | None = None
@@ -242,9 +273,11 @@ def execute_mission(
     abort_signal: Callable[[], bool] | None = None,
     airspace: AirspaceConfig | None = None,
     obstacle_source: Callable[[TelemetryState], list[ObstacleTrack]] | None = None,
+    landing_target: LatLon | None = None,
+    capture_photos: bool = False,
     min_battery_rth_pct: float = 25.0,
     poll_interval_s: float = 0.5,
-    mission_timeout_s: float = 180.0,
+    mission_timeout_s: float | None = None,
     rth_timeout_s: float = 120.0,
     log_dir: Path = Path("data/flight_logs"),
 ) -> FlightLog:
@@ -301,6 +334,7 @@ def execute_mission(
     end_battery: float | None = None
     max_alt_m = 0.0
     rth_reason: str | None = None
+    completed_waypoint_idx: int | None = None
 
     try:
         home = client.get_home()
@@ -343,24 +377,40 @@ def execute_mission(
         )
 
         # 3. Upload & start mission
-        client.upload_and_start_mission(plan.waypoints)
+        if capture_photos:
+            client.upload_and_start_mission(plan.waypoints, capture_photos=True)
+        else:
+            client.upload_and_start_mission(plan.waypoints)
         events.append(
             FlightEvent(
                 timestamp=_utc_now(),
                 stage="MISSION_STARTED",
                 detail=f"Uploaded and started {len(plan.waypoints)}-waypoint mission",
-                data={"waypoints_count": len(plan.waypoints)},
+                data={
+                    "waypoints_count": len(plan.waypoints),
+                    "capture_photos": capture_photos,
+                },
             )
         )
 
         # 4. Monitor waypoints & watchdog Auto-RTH / 4D DAA conditions
+        effective_timeout_s = (
+            float(mission_timeout_s)
+            if mission_timeout_s is not None
+            else estimate_mission_timeout_s(
+                plan,
+                home,
+                cruise_speed_mps=plan.waypoints[0].speed_mps if plan.waypoints else 5.0,
+                landing_target=landing_target,
+            )
+        )
         daa_airspace = _to_daa_airspace(home, airspace, min_battery_rth_pct)
         daa_held = False
         last_wp = -1
         prev_tel: TelemetryState | None = None
         prev_ts: float | None = None
         heading_deg = 0.0
-        deadline = time.monotonic() + mission_timeout_s
+        deadline = time.monotonic() + effective_timeout_s
         while time.monotonic() < deadline:
             tel = client.read_telemetry()
             now_ts = time.monotonic()
@@ -487,6 +537,8 @@ def execute_mission(
                 )
 
             current, total = client.mission_progress()
+            if current > 0 and plan.waypoints:
+                completed_waypoint_idx = min(current - 1, len(plan.waypoints) - 1)
             if current > last_wp:
                 last_wp = current
                 events.append(
@@ -497,6 +549,7 @@ def execute_mission(
                         data={
                             "current": current,
                             "total": total,
+                            "completed_waypoint_idx": completed_waypoint_idx,
                             "lat": tel.position.lat,
                             "lon": tel.position.lon,
                             "alt_m": tel.alt_m,
@@ -506,28 +559,38 @@ def execute_mission(
                 )
 
             if client.is_mission_finished():
+                if plan.waypoints:
+                    completed_waypoint_idx = len(plan.waypoints) - 1
                 events.append(
                     FlightEvent(
                         timestamp=_utc_now(),
                         stage="WAYPOINTS_COMPLETE",
                         detail=f"All {total} waypoints completed",
-                        data={"lat": tel.position.lat, "lon": tel.position.lon, "alt_m": tel.alt_m},
+                        data={
+                            "completed_waypoint_idx": completed_waypoint_idx,
+                            "lat": tel.position.lat,
+                            "lon": tel.position.lon,
+                            "alt_m": tel.alt_m,
+                        },
                     )
                 )
                 break
 
             time.sleep(poll_interval_s)
         else:
-            rth_reason = f"Mission exceeded {mission_timeout_s:.1f}s timeout"
+            rth_reason = f"Mission exceeded {effective_timeout_s:.1f}s timeout"
 
-        # 5. Return to launch (either Auto-RTH fallback or normal mission completion RTH)
+        # 5. Return to launch or dock-to-dock relay landing
         if rth_reason is not None:
             events.append(
                 FlightEvent(
                     timestamp=_utc_now(),
                     stage="AUTO_RTH_TRIGGERED",
                     detail=f"Auto-RTH triggered: {rth_reason}",
-                    data={"reason": rth_reason},
+                    data={
+                        "reason": rth_reason,
+                        "completed_waypoint_idx": completed_waypoint_idx,
+                    },
                 )
             )
             client.return_to_launch()
@@ -543,6 +606,7 @@ def execute_mission(
                 ended_at=_utc_now(),
                 home=home,
                 waypoints_count=len(plan.waypoints),
+                completed_waypoint_idx=completed_waypoint_idx,
                 max_alt_m=round(max_alt_m, 2),
                 start_battery_pct=start_battery,
                 end_battery_pct=end_battery,
@@ -552,14 +616,32 @@ def execute_mission(
             _write_log(log, log_dir)
             return log
 
-        client.return_to_launch()
-        events.append(
-            FlightEvent(
-                timestamp=_utc_now(),
-                stage="RTH_COMMANDED",
-                detail="Return-to-Launch commanded after mission completion",
+        if landing_target is not None and haversine_m(home, landing_target) > 5.0:
+            relay_alt_m = plan.waypoints[-1].alt_m if plan.waypoints else 25.0
+            client.goto_location(landing_target.lat, landing_target.lon, relay_alt_m)
+            events.append(
+                FlightEvent(
+                    timestamp=_utc_now(),
+                    stage="RELAY_LANDING_COMMANDED",
+                    detail=(
+                        f"Dock-to-dock relay commanded to ({landing_target.lat:.6f}, "
+                        f"{landing_target.lon:.6f}) at {relay_alt_m:.1f}m AGL"
+                    ),
+                    data={
+                        "landing_target": landing_target.model_dump(),
+                        "alt_m": relay_alt_m,
+                    },
+                )
             )
-        )
+        else:
+            client.return_to_launch()
+            events.append(
+                FlightEvent(
+                    timestamp=_utc_now(),
+                    stage="RTH_COMMANDED",
+                    detail="Return-to-Launch commanded after mission completion",
+                )
+            )
         max_alt_m, end_battery = _wait_for_landing(
             client, events, samples, max_alt_m, rth_timeout_s, poll_interval_s
         )
@@ -571,6 +653,7 @@ def execute_mission(
             ended_at=_utc_now(),
             home=home,
             waypoints_count=len(plan.waypoints),
+            completed_waypoint_idx=completed_waypoint_idx,
             max_alt_m=round(max_alt_m, 2),
             start_battery_pct=start_battery,
             end_battery_pct=end_battery,
@@ -587,7 +670,10 @@ def execute_mission(
                 timestamp=_utc_now(),
                 stage="AUTO_RTH_TRIGGERED",
                 detail=f"Exception triggered emergency Auto-RTH: {exc}",
-                data={"error": str(exc)},
+                data={
+                    "error": str(exc),
+                    "completed_waypoint_idx": completed_waypoint_idx,
+                },
             )
         )
         try:
@@ -609,6 +695,7 @@ def execute_mission(
             ended_at=_utc_now(),
             home=home,
             waypoints_count=len(plan.waypoints),
+            completed_waypoint_idx=completed_waypoint_idx,
             max_alt_m=round(max_alt_m, 2),
             start_battery_pct=start_battery,
             end_battery_pct=end_battery,

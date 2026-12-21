@@ -14,6 +14,9 @@ class GeoPoint(BaseModel):
     lon: float = Field(..., ge=-180.0, le=180.0)
 
 
+LatLon = GeoPoint
+
+
 class Waypoint(GeoPoint):
     """Target 3D mission waypoint relative to home altitude."""
 

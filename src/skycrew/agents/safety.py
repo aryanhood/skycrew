@@ -12,6 +12,7 @@ import math
 from skycrew.models import (
     AirspaceConfig,
     GeoPoint,
+    LatLon,
     MissionPlan,
     SafetyCheckItem,
     SafetyDecision,
@@ -152,6 +153,10 @@ def evaluate_safety(
     plan: MissionPlan,
     telemetry: TelemetryState,
     airspace: AirspaceConfig,
+    *,
+    max_low_risk_route_m: float = _LONG_MISSION_DISTANCE_M,
+    max_low_risk_waypoints: int = _MAX_LOW_RISK_WAYPOINTS,
+    landing_target: LatLon | None = None,
 ) -> SafetyDecision:
     """Run deterministic pre-flight safety checks and assign risk tier.
 
@@ -245,7 +250,8 @@ def evaluate_safety(
     min_nfz_clearance_m: float | None = None
 
     if has_waypoints:
-        path_points: list[GeoPoint] = [airspace.home, *plan.waypoints, airspace.home]
+        end_point: GeoPoint = landing_target if landing_target is not None else airspace.home
+        path_points: list[GeoPoint] = [airspace.home, *plan.waypoints, end_point]
         for idx in range(len(path_points) - 1):
             total_distance_m += haversine_m(path_points[idx], path_points[idx + 1])
 
@@ -282,13 +288,21 @@ def evaluate_safety(
             for i, wp in enumerate(plan.waypoints)
             if not point_in_polygon(wp, airspace.boundary.vertices)
         ]
+        landing_outside = (
+            landing_target is not None
+            and not point_in_polygon(landing_target, airspace.boundary.vertices)
+        )
         _record(
             "geofence_boundary",
-            len(outside_boundary) == 0,
+            len(outside_boundary) == 0 and not landing_outside,
             "BLOCK",
             f"All waypoints inside '{airspace.boundary.name}'"
-            if not outside_boundary
-            else f"Waypoints {outside_boundary} outside geofence '{airspace.boundary.name}'.",
+            if not outside_boundary and not landing_outside
+            else (
+                f"Landing target outside geofence '{airspace.boundary.name}'."
+                if landing_outside and not outside_boundary
+                else f"Waypoints {outside_boundary} outside geofence '{airspace.boundary.name}'."
+            ),
         )
 
         nfz_hits: list[str] = []
@@ -332,24 +346,24 @@ def evaluate_safety(
                 else f"Waypoint within {_NFZ_PROXIMITY_HIGH_RISK_M:.0f}m of NFZ (clearance {min_nfz_clearance_m:.1f}m).",
             )
 
-        distance_ok = total_distance_m <= _LONG_MISSION_DISTANCE_M
+        distance_ok = total_distance_m <= max_low_risk_route_m
         _record(
             "mission_distance_margin",
             distance_ok,
             "HIGH_RISK",
-            f"Total path {total_distance_m:.1f}m <= {_LONG_MISSION_DISTANCE_M:.0f}m"
+            f"Total path {total_distance_m:.1f}m <= {max_low_risk_route_m:.0f}m"
             if distance_ok
-            else f"Long BVLOS-class path ({total_distance_m:.1f}m > {_LONG_MISSION_DISTANCE_M:.0f}m).",
+            else f"Long BVLOS-class path ({total_distance_m:.1f}m > {max_low_risk_route_m:.0f}m).",
         )
 
-        wp_count_ok = len(plan.waypoints) <= _MAX_LOW_RISK_WAYPOINTS
+        wp_count_ok = len(plan.waypoints) <= max_low_risk_waypoints
         _record(
             "waypoint_complexity",
             wp_count_ok,
             "HIGH_RISK",
-            f"Waypoint count {len(plan.waypoints)} <= {_MAX_LOW_RISK_WAYPOINTS}"
+            f"Waypoint count {len(plan.waypoints)} <= {max_low_risk_waypoints}"
             if wp_count_ok
-            else f"Complex mission with {len(plan.waypoints)} waypoints (> {_MAX_LOW_RISK_WAYPOINTS}).",
+            else f"Complex mission with {len(plan.waypoints)} waypoints (> {max_low_risk_waypoints}).",
         )
 
     if blocking:
