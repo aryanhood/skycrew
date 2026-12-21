@@ -13,9 +13,6 @@ data/*.db-wal
 data/*.db-shm
 data/*.jsonl
 data/uploads/
-frontend/node_modules/
-frontend/dist/
-*.tsbuildinfo
 *.tfstate
 *.tfstate.*
 .terraform/

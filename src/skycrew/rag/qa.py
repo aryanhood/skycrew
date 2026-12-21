@@ -19,7 +19,8 @@ from skycrew.config import (
     load_tracing_config,
     verify_langsmith_connection,
 )
-from skycrew.rag.pinecone_store import PineconeStore, RetrievedChunk, _is_retryable_error
+from skycrew.rag.local_store import SopStore, build_sop_store
+from skycrew.rag.pinecone_store import RetrievedChunk, _is_retryable_error
 from skycrew.telemetry_cost import log_llm_usage
 
 _CITATION_RE = re.compile(r"\bSOP-\d{3}\b")
@@ -139,11 +140,11 @@ def _format_context(chunks: list[RetrievedChunk]) -> str:
 
 
 class SopRagAssistant:
-    """Coordinates Pinecone retrieval, Gemini grounded answering, and LangSmith tracing."""
+    """Coordinates SOP retrieval (local SQLite FTS5 or Pinecone), Gemini grounded answering, and LangSmith tracing."""
 
     def __init__(
         self,
-        store: PineconeStore | None = None,
+        store: SopStore | None = None,
         generator: TextGenerator | None = None,
         *,
         llm_cfg: LlmConfig | None = None,
@@ -151,7 +152,7 @@ class SopRagAssistant:
         langsmith_client: LangSmithClient | None = None,
         verify_tracing: bool = True,
     ) -> None:
-        self.store = store or PineconeStore()
+        self.store: SopStore = store or build_sop_store(llm_cfg=llm_cfg)
         if generator is None:
             cfg = llm_cfg or load_llm_config()
             generator = GeminiGenerator(api_key=cfg.gemini_api_key, model=cfg.gemini_model)

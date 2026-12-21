@@ -1,4 +1,4 @@
-"""Unit tests for unified SkyCrew features: SQLite store, presets, audit chain, exporters, and UI."""
+"""Unit tests for unified SkyCrew features: SQLite store, presets, audit chain, exporters, and headless API."""
 
 from __future__ import annotations
 
@@ -168,12 +168,7 @@ def test_exporters_output_valid_standards_formats() -> None:
     assert ros2["poses"][0]["pose"]["position"]["z"] == 35.0
 
 
-def test_api_sites_audit_exports_and_public_ui(tmp_path: Path) -> None:
-    ui_dir = tmp_path / "dist"
-    (ui_dir / "assets").mkdir(parents=True)
-    (ui_dir / "index.html").write_text("<html><body>SkyCrew UI</body></html>", encoding="utf-8")
-    (ui_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
-
+def test_api_sites_audit_exports_and_root_descriptor(tmp_path: Path) -> None:
     db_file = tmp_path / "api_state.db"
     app = create_app(
         api_key="test-key",
@@ -181,15 +176,19 @@ def test_api_sites_audit_exports_and_public_ui(tmp_path: Path) -> None:
         planner_agent=_StubPlanner(),
         enable_tracing=False,
         db_path=db_file,
-        ui_dist_dir=ui_dir,
     )
     client = TestClient(app)
     headers = {"X-API-Key": "test-key"}
 
-    # Public static UI & health
-    assert client.get("/").status_code == 200
-    assert "SkyCrew UI" in client.get("/").text
-    assert client.get("/assets/app.js").status_code == 200
+    # Public JSON service descriptor & health (headless core engine — no static UI mounted)
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    root_body = root_resp.json()
+    assert root_body["service"] == "skycrew-core"
+    assert root_body["role"] == "headless-flight-safety-engine"
+    assert root_body["docs"] == "/docs"
+    assert root_body["health"] == "/health"
+    assert root_body["ui"] == "https://github.com/aryanhood/skycrew-ai"
     assert client.get("/health").status_code == 200
 
     # Protected endpoints reject unauthenticated requests

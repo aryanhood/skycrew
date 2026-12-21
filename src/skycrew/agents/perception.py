@@ -32,7 +32,8 @@ from skycrew.config import (
     load_vision_config,
     verify_langsmith_connection,
 )
-from skycrew.rag.pinecone_store import PineconeStore, _is_retryable_error
+from skycrew.rag.local_store import SopStore, build_sop_store
+from skycrew.rag.pinecone_store import _is_retryable_error
 from skycrew.telemetry_cost import log_llm_usage
 
 MAX_IMAGE_DIM = 1024
@@ -301,7 +302,7 @@ class PerceptionAgent:
     def __init__(
         self,
         vision_caller: VisionModelCaller | None = None,
-        store: PineconeStore | None = None,
+        store: SopStore | None = None,
         *,
         llm_cfg: LlmConfig | None = None,
         tracing_cfg: TracingConfig | None = None,
@@ -365,7 +366,7 @@ class PerceptionAgent:
                 raise PerceptionError(
                     f"Refusing to write invalid VLM output to mission_memory: {validation_error}"
                 )
-            store = self.store or PineconeStore()
+            store = self.store or build_sop_store()
             summary = (
                 f"Image={image_path.name} | people={parsed.people_count}, "
                 f"vehicles={parsed.vehicle_count}, two_wheelers={parsed.two_wheeler_count}, "

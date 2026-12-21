@@ -25,7 +25,7 @@ from skycrew.config import (
 )
 from skycrew.graph import build_mission_graph
 from skycrew.models import AirspaceConfig, GeofencePolygon, GeoPoint
-from skycrew.rag.pinecone_store import PineconeStore
+from skycrew.rag.local_store import build_sop_store
 from skycrew.sim.mavsdk_client import MavsdkClient
 
 
@@ -102,9 +102,13 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
         api_url=tracing_cfg.langsmith_endpoint,
     )
     llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-    rag_cfg = RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
+    rag_cfg = (
+        RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
+        if cfg.sop_store_backend == "pinecone"
+        else None
+    )
 
-    store = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+    store = build_sop_store(llm_cfg=llm_cfg, rag_cfg=rag_cfg)
     planner = PlannerAgent(store=store, llm_cfg=llm_cfg)
     perception = (
         PerceptionAgent(store=store, llm_cfg=llm_cfg, langsmith_client=ls_client)

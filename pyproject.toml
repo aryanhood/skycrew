@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "skycrew"
 version = "0.1.0"
-description = "Multi-agent autonomous drone mission copilot built with LangGraph, Pinecone, Gemini LLM/VLM, PX4 SITL (MAVSDK), 4D DAA, LangSmith, SQLite audit ledger, React UI, and FastAPI on AWS."
+description = "Headless autonomous drone flight, deterministic safety, 4D DAA, and PX4 SITL core engine built with LangGraph, SQLite FTS5 / Pinecone RAG, Gemini LLM/VLM, MAVSDK, LangSmith, and FastAPI."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -23,7 +23,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "httpx>=0.27.0",
     "pillow>=10.0.0",
-    "dynamic-envelope @ https://github.com/aryanhood/drone-agent/archive/16763276b4dad0d54f68ae7eef71cd948bcaac22.tar.gz",
+    "dynamic-envelope @ https://github.com/aryanhood/drone-agent/archive/3ffa738d79a05b16e44c4709e22b21c8fd11d82b.tar.gz",
 ]
 
 [project.optional-dependencies]

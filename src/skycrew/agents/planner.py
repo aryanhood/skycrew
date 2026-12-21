@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from skycrew.config import LlmConfig, load_llm_config
 from skycrew.models import GeoPoint, MissionPlan, Waypoint
-from skycrew.rag.pinecone_store import PineconeStore
+from skycrew.rag.local_store import SopStore, build_sop_store
 from skycrew.telemetry_cost import log_llm_usage
 
 
@@ -56,17 +56,17 @@ Keep waypoints compact (typically 25m-60m from home for yard/perimeter inspectio
 
 
 class PlannerAgent:
-    """Real Gemini tool-calling Mission Planner backed by Pinecone SOP RAG & mission memory."""
+    """Real Gemini tool-calling Mission Planner backed by local FTS5 or Pinecone SOP RAG & memory."""
 
     def __init__(
         self,
-        store: PineconeStore | None = None,
+        store: SopStore | None = None,
         *,
         llm_cfg: LlmConfig | None = None,
         llm_with_tools: Any | None = None,
     ) -> None:
-        self.store = store or PineconeStore()
         self._llm_cfg = llm_cfg or (None if llm_with_tools is not None else load_llm_config())
+        self.store: SopStore = store or build_sop_store(llm_cfg=self._llm_cfg)
         self._injected_llm = llm_with_tools
 
     @traceable(run_type="chain", name="skycrew_planner_agent")

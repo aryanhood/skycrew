@@ -1,15 +1,18 @@
-# SkyCrew Operational Runbook
+# SkyCrew Core Operational Runbook
+
+> **Role:** Headless Autonomous Flight, Deterministic Safety & PX4 SITL Core Engine. For the interactive satellite map operator UI, see [`aryanhood/skycrew-ai`](https://github.com/aryanhood/skycrew-ai).
 
 ## 1. Prerequisites
 - Python `3.12+` + isolated `.venv`:
   - Runtime: `pip install -r requirements-skycrew.txt`
   - Dev/test: `pip install -e ".[dev]"` (or `pip install "pytest>=8.0" "ruff>=0.8"`)
-- Node.js `22+` (for building the Mission Control Web UI in `frontend/`)
-- Docker Desktop (for headless `px4io/px4-sitl:v1.18.0` SIH simulator & multi-stage non-root SkyCrew container)
+- Docker Desktop (for headless `px4io/px4-sitl:v1.18.0` SIH simulator & single-stage non-root `python:3.12-slim` SkyCrew Core container)
 - `.env` file (git-ignored) containing:
   - `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-2.5-flash`)
   - Optional vision backend: `VISION_BACKEND` (`gemini` or `aerial_vlm`), `AERIAL_VLM_URL`, `AERIAL_VLM_API_KEY`
-  - `PINECONE_API_KEY`, `PINECONE_INDEX=skycrew-sops`
+  - SOP & mission memory backend: `SOP_STORE_BACKEND` (`pinecone` default, or `local` for zero-latency offline SQLite FTS5 over `knowledge/sops/SOP-*.md`)
+    - When `SOP_STORE_BACKEND=pinecone`: `PINECONE_API_KEY`, `PINECONE_INDEX=skycrew-sops`
+    - When `SOP_STORE_BACKEND=local`: no `PINECONE_API_KEY` needed (optional `SKYCREW_SOPS_DIR`, `SKYCREW_LOCAL_SOP_DB`)
   - `LANGSMITH_API_KEY`, `LANGSMITH_ENDPOINT` (set `https://apac.api.smith.langchain.com` for APAC, `https://eu.api.smith.langchain.com` for EU, or default US)
   - `LANGSMITH_PROJECT`
   - `SKYCREW_API_KEY` (required by FastAPI auth; fails fast if omitted)
@@ -23,15 +26,13 @@
 ## 2. Start & Stop Locally (Docker Compose)
 
 ```powershell
-# Build (React 19 UI + Python 3.12 non-root runtime) & start PX4 SITL + SkyCrew API/UI
+# Build (single-stage Python 3.12 non-root headless runtime) & start PX4 SITL + SkyCrew Core API
 docker compose up -d --build
 
-# Check health & memory (< 4 GB total)
+# Check root service descriptor, health & memory (< 4 GB total)
+Invoke-RestMethod http://127.0.0.1:8000/
 Invoke-RestMethod http://127.0.0.1:8000/health
 docker stats --no-stream skycrew-px4 skycrew-app
-
-# Open Mission Control Web UI
-# http://127.0.0.1:8000/
 
 # Stop cleanly
 docker compose down
@@ -57,8 +58,11 @@ Pass `--decision approve` or `--decision reject` for non-interactive runs.
 - **4D DAA Hold & Resume:** converging obstacles evaluated via `dynamic-envelope` with live ENU velocity/heading estimation command `hold()` (`DAA_HOLD`) when geofence- and battery-safe, then resume via `start_mission()` (`DAA_RESUMED`) once `CLEAR`. Unsafe avoidance or hold/resume failure triggers `AUTO_RTH_TRIGGERED`.
 - **Auto-RTH:** mid-flight link loss, battery below threshold, or operator abort triggers `return_to_launch()` and waits until PX4 reports `ON_GROUND` and `armed=False`.
 
-### Key API Endpoints (all require `X-API-Key` except `/health`, `/`, `/assets/*`)
+### Key API Endpoints (all require `X-API-Key` except `GET /` and `GET /health`)
+- `GET /` — public JSON service descriptor (`skycrew-core`)
+- `GET /health` — public health & RSS memory probe
 - `GET /auth/check` — verify API key
+- `POST /sops/query` — grounded SOP Q&A (uses `SOP_STORE_BACKEND=local` SQLite FTS5 or `pinecone`)
 - `GET /sites`, `POST /sites`, `POST /sites/{site_id}/activate`, `POST /sites/{site_id}/nfz`, `DELETE /sites/{site_id}/nfz/{nfz_name}` — site presets & dynamic NFZ management
 - `POST /missions/plan-and-check` — plan & check against specified or active site airspace (with real NFZs)
 - `POST /missions` — start async mission (`mission_id` strictly validated against `^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`, optional `sim_obstacle: true`, `image_base64` capped at 15 MiB -> HTTP `413`)
@@ -68,17 +72,13 @@ Pass `--decision approve` or `--decision reject` for non-interactive runs.
 
 ---
 
-## 4. Running Tests, UI Build, Evals & Load Test
+## 4. Running Tests, Evals & Load Test
 
 ```powershell
-# Lint + unit/integration test suite (78 tests)
+# Lint + unit/integration test suite (83 tests, 0 Ruff errors)
 ruff check src/skycrew tests/skycrew eval scripts
 $env:PYTHONPATH = "src;."
 .\.venv\Scripts\python -m pytest tests/skycrew -v
-
-# Mission Control Web UI build
-npm --prefix frontend ci
-npm --prefix frontend run build
 
 # Evals & bounded load test
 .\.venv\Scripts\python eval/rag_eval.py --run-eval --delay-s 2.5
@@ -92,7 +92,7 @@ npm --prefix frontend run build
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |
-| `SkyCrewConfigError` on startup | Missing key in `.env` / Secrets Manager | Populate required env var; never bypass validation |
+| `SkyCrewConfigError` on startup | Missing key in `.env` / Secrets Manager or invalid `SOP_STORE_BACKEND` | Populate required env var (or set `SOP_STORE_BACKEND=local` when running without Pinecone); never bypass validation |
 | LangSmith `403 Forbidden` | Key region mismatches `LANGSMITH_ENDPOINT` | Set `LANGSMITH_ENDPOINT` to APAC/EU/US matching the token |
 | `MavsdkFlightError: Timed out` | PX4 container not healthy or missing `-d` / `eth0` | Verify `px4` healthcheck is healthy and `entrypoint: ["/opt/px4/bin/px4"]` |
 | `401 Unauthorized` on API routes | Missing or mismatched `X-API-Key` header | Pass `X-API-Key: $SKYCREW_API_KEY` |
@@ -100,12 +100,12 @@ npm --prefix frontend run build
 | `413` on `POST /missions` | Decoded `image_base64` exceeds 15 MiB | Resize/compress image before upload |
 | `audit/verify` returns `valid: false` | Tampering or corruption in SQLite `audit_ledger` | Inspect `broken_seq`, isolate DB snapshot, restore verified backup |
 | Gemini `429 RESOURCE_EXHAUSTED` | Free-tier RPM/RPD limit hit | Keep `--delay-s` >= 2.5s; resume from JSONL checkpoint |
-| `504 Gateway Timeout` on AWS HTTPS `/sops/query` | API Gateway HTTP API hard **30s** integration timeout exceeded | Fixed AWS HTTP API quota; keep `/sops/query` load small; use async `POST /missions` + polling |
+| `504 Gateway Timeout` on AWS HTTPS `/sops/query` | API Gateway HTTP API hard **30s** integration timeout exceeded | Use `SOP_STORE_BACKEND=local` to eliminate cross-region Pinecone hops; use async `POST /missions` + polling |
 
 ---
 
 ## 6. AWS Rollback Checklist
 1. Revert ECS Fargate task definition / service to previous pinned ECR image digest in Terraform (`infra/aws/`).
 2. Rotate compromised secrets in AWS Secrets Manager (`skycrew/prod/secrets`).
-3. Check CloudWatch logs (`/ecs/skycrew`) + `/health` + `/metrics` + `/audit/verify` (`X-API-Key` required on `/metrics` and `/audit/verify`).
+3. Check CloudWatch logs (`/ecs/skycrew`) + `/` + `/health` + `/metrics` + `/audit/verify` (`X-API-Key` required on `/metrics` and `/audit/verify`).
 4. Remember **30s hard timeout** on the public API Gateway HTTP API (`*.execute-api.ap-south-1.amazonaws.com`); internal ALB (`internal = true`) is only reachable through the VPC Link.

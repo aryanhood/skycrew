@@ -1,8 +1,8 @@
-"""FastAPI service for SkyCrew SOP RAG, async Mission Copilot, DAA, Sites, Exporters, Audit, and Web UI.
+"""Headless FastAPI service for SkyCrew SOP RAG, async Mission Copilot, DAA, Sites, Exporters, and Audit.
 
 Authentication:
-- `GET /health` and static Web UI routes (`/`, `/assets/*`) are public.
-- Every API endpoint requires `X-API-Key` matching `SKYCREW_API_KEY` (fail-fast if unset).
+- `GET /` (JSON service descriptor) and `GET /health` are public.
+- Every operational API endpoint requires `X-API-Key` matching `SKYCREW_API_KEY` (fail-fast if unset).
 """
 
 from __future__ import annotations
@@ -25,8 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.responses import FileResponse, PlainTextResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import PlainTextResponse
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 from langsmith import Client as LangSmithClient
@@ -40,7 +39,6 @@ from skycrew.agents.planner import PlannerAgent
 from skycrew.agents.safety import evaluate_safety
 from skycrew.config import (
     LlmConfig,
-    RagConfig,
     TracingConfig,
     load_api_config,
     load_config,
@@ -57,7 +55,7 @@ from skycrew.exporters import (
 )
 from skycrew.graph import build_mission_graph
 from skycrew.models import AirspaceConfig, GeofencePolygon, GeoPoint, TelemetryState
-from skycrew.rag.pinecone_store import PineconeStore
+from skycrew.rag.local_store import SopStore, build_sop_store
 from skycrew.rag.qa import RagAnswer, SopRagAssistant
 from skycrew.sim.mavsdk_client import FlightClient, MavsdkClient
 from skycrew.sites.presets import SitePreset
@@ -268,15 +266,6 @@ def _resolve_db_path(db_path: Path | None) -> Path:
     return Path(tempfile.gettempdir()) / "skycrew_state.db"
 
 
-def _resolve_ui_dist_dir(ui_dist_dir: Path | None) -> Path:
-    if ui_dist_dir is not None:
-        return Path(ui_dist_dir)
-    env_ui = os.environ.get("SKYCREW_UI_DIST_DIR", "").strip()
-    if env_ui:
-        return Path(env_ui)
-    return Path(__file__).resolve().parents[2] / "frontend" / "dist"
-
-
 def _apply_safety_limits(airspace: AirspaceConfig, limits: Any) -> AirspaceConfig:
     return airspace.model_copy(
         update={
@@ -292,6 +281,7 @@ def _apply_safety_limits(airspace: AirspaceConfig, limits: Any) -> AirspaceConfi
 def create_app(
     *,
     api_key: str | None = None,
+    sop_store: SopStore | None = None,
     rag_assistant: Any | None = None,
     planner_agent: Any | None = None,
     flight_client_factory: Callable[[], FlightClient] | None = None,
@@ -299,12 +289,10 @@ def create_app(
     langsmith_client: LangSmithClient | None = None,
     enable_tracing: bool = True,
     db_path: Path | None = None,
-    ui_dist_dir: Path | None = None,
 ) -> FastAPI:
     """FastAPI application factory (fails fast if SKYCREW_API_KEY is missing)."""
     resolved_key = api_key if api_key is not None else load_api_config().api_key
     store = SkyCrewStore(_resolve_db_path(db_path))
-    resolved_ui_dir = _resolve_ui_dist_dir(ui_dist_dir)
     missions: dict[str, _MissionRecord] = {}
     missions_lock = threading.Lock()
     singletons_lock = threading.Lock()
@@ -312,21 +300,24 @@ def create_app(
     flight_log_dir = Path(tempfile.gettempdir()) / "skycrew_flight_logs"
     flight_log_dir.mkdir(parents=True, exist_ok=True)
 
+    def _get_sop_store(llm_cfg: LlmConfig | None = None) -> SopStore:
+        nonlocal sop_store
+        if sop_store is None:
+            sop_store = build_sop_store(llm_cfg=llm_cfg)
+        return sop_store
+
     def _get_rag() -> SopRagAssistant:
         nonlocal rag_assistant
         with singletons_lock:
             if rag_assistant is None:
-                cfg = load_config(required=("llm", "pinecone", "langsmith"))
+                cfg = load_config(required=("llm", "langsmith"))
                 llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-                rag_cfg = RagConfig(
-                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
-                )
                 tracing_cfg = TracingConfig(
                     langsmith_api_key=cfg.langsmith_api_key,
                     langsmith_project=cfg.langsmith_project,
                     langsmith_endpoint=cfg.langsmith_endpoint,
                 )
-                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 rag_assistant = SopRagAssistant(
                     store=store_rag,
                     llm_cfg=llm_cfg,
@@ -339,12 +330,9 @@ def create_app(
         nonlocal planner_agent
         with singletons_lock:
             if planner_agent is None:
-                cfg = load_config(required=("llm", "pinecone"))
+                cfg = load_config(required=("llm",))
                 llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-                rag_cfg = RagConfig(
-                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
-                )
-                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 planner_agent = PlannerAgent(store=store_rag, llm_cfg=llm_cfg)
             return planner_agent
 
@@ -352,12 +340,9 @@ def create_app(
         nonlocal perception_agent
         with singletons_lock:
             if perception_agent is None:
-                cfg = load_config(required=("llm", "pinecone"))
+                cfg = load_config(required=("llm",))
                 llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-                rag_cfg = RagConfig(
-                    pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index
-                )
-                store_rag = PineconeStore(rag_cfg=rag_cfg, llm_cfg=llm_cfg)
+                store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 perception_agent = PerceptionAgent(
                     store=store_rag,
                     llm_cfg=llm_cfg,
@@ -661,8 +646,22 @@ def create_app(
                     client.close()
             with contextlib.suppress(Exception):
                 store.close()
+            if sop_store is not None and hasattr(sop_store, "close"):
+                with contextlib.suppress(Exception):
+                    sop_store.close()
 
-    app = FastAPI(title="SkyCrew Mission Control API", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="SkyCrew Core API", version=__version__, lifespan=lifespan)
+
+    @app.get("/")
+    def service_root() -> dict[str, Any]:
+        return {
+            "service": "skycrew-core",
+            "role": "headless-flight-safety-engine",
+            "version": __version__,
+            "docs": "/docs",
+            "health": "/health",
+            "ui": "https://github.com/aryanhood/skycrew-ai",
+        }
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -979,17 +978,5 @@ def create_app(
             "rss_mb": get_process_rss_mb(),
             **GLOBAL_COST_TRACKER.snapshot(),
         }
-
-    # ── Built React Mission Control Web UI (public static assets) ──────────
-
-    index_html = resolved_ui_dir / "index.html"
-    if resolved_ui_dir.is_dir() and index_html.is_file():
-        assets_dir = resolved_ui_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="skycrew-ui-assets")
-
-        @app.get("/", include_in_schema=False)
-        def serve_ui() -> FileResponse:
-            return FileResponse(index_html)
 
     return app

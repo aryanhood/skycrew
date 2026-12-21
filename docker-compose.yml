@@ -31,6 +31,7 @@ services:
       - MAVSDK_ADDRESS=udpout://px4:14580
       - SKYCREW_API_KEY=${SKYCREW_API_KEY:-skycrew-local-compose-key}
       - SKYCREW_DB_PATH=${SKYCREW_DB_PATH:-/app/data/flight_logs/skycrew.db}
+      - SOP_STORE_BACKEND=${SOP_STORE_BACKEND:-pinecone}
       - VISION_BACKEND=${VISION_BACKEND:-gemini}
       - AERIAL_VLM_URL=${AERIAL_VLM_URL:-}
       - AERIAL_VLM_API_KEY=${AERIAL_VLM_API_KEY:-}

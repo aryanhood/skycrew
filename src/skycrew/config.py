@@ -87,6 +87,15 @@ class VisionConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SopStoreConfig:
+    """SOP knowledge & mission memory backend selection: pinecone (default) or local SQLite FTS5."""
+
+    backend: Literal["pinecone", "local"] = "pinecone"
+    sops_dir: str | None = None
+    local_db_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SkyCrewConfig:
     """Combined validated runtime configuration for full multi-agent runs."""
 
@@ -98,6 +107,7 @@ class SkyCrewConfig:
     langsmith_project: str
     mavsdk_address: str
     langsmith_endpoint: str = DEFAULT_LANGSMITH_ENDPOINT
+    sop_store_backend: Literal["pinecone", "local"] = "pinecone"
     max_altitude_m: float = 120.0
     min_battery_pct: float = 30.0
     high_risk_altitude_m: float = 80.0
@@ -352,6 +362,27 @@ def load_vision_config(
     )
 
 
+def load_sop_store_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_dotenv_file: bool = True,
+) -> SopStoreConfig:
+    """Validate SOP_STORE_BACKEND (pinecone|local) and optional local paths."""
+    source = _resolve_env(env, load_dotenv_file=load_dotenv_file)
+    errors: list[str] = []
+    backend = _get_str(source, "SOP_STORE_BACKEND", "pinecone").lower()
+    if backend not in ("pinecone", "local"):
+        errors.append(
+            f"- SOP_STORE_BACKEND: invalid value '{backend}'. Expected 'pinecone' or 'local'."
+        )
+    _raise_if_errors(errors)
+    return SopStoreConfig(
+        backend=backend,  # type: ignore[arg-type]
+        sops_dir=_get_str(source, "SKYCREW_SOPS_DIR") or None,
+        local_db_path=_get_str(source, "SKYCREW_LOCAL_SOP_DB") or None,
+    )
+
+
 def load_config(
     env: Mapping[str, str] | None = None,
     *,
@@ -360,7 +391,8 @@ def load_config(
 ) -> SkyCrewConfig:
     """Load and validate configuration for the requested subset of services.
 
-    When `required` is None, validates all services (`llm`, `pinecone`, `langsmith`, `mavsdk`).
+    When `required` is None, validates all services (`llm`, `pinecone`, `langsmith`, `mavsdk`),
+    omitting `pinecone` credentials if `SOP_STORE_BACKEND=local` is explicitly selected.
     Services not in `required` are not checked for presence.
     """
     selected = tuple(ALL_SERVICES if required is None else required)
@@ -373,6 +405,11 @@ def load_config(
 
     gemini_api_key = _get_str(source, "GEMINI_API_KEY")
     gemini_model = _get_str(source, "GEMINI_MODEL", "gemini-2.5-flash")
+    sop_store_backend = _get_str(source, "SOP_STORE_BACKEND", "pinecone").lower()
+    if sop_store_backend not in ("pinecone", "local"):
+        errors.append(
+            f"- SOP_STORE_BACKEND: invalid value '{sop_store_backend}'. Expected 'pinecone' or 'local'."
+        )
     pinecone_api_key = _get_str(source, "PINECONE_API_KEY")
     pinecone_index = _get_str(source, "PINECONE_INDEX", "skycrew-sops")
     langsmith_api_key = _get_str(source, "LANGSMITH_API_KEY")
@@ -382,7 +419,10 @@ def load_config(
 
     if "llm" in selected and not gemini_api_key:
         errors.append("- GEMINI_API_KEY: required for Planner LLM and Perception VLM (no mock fallback)")
-    if "pinecone" in selected:
+    require_pinecone = "pinecone" in selected and not (
+        required is None and sop_store_backend == "local"
+    )
+    if require_pinecone:
         if not pinecone_api_key:
             errors.append("- PINECONE_API_KEY: required for Pinecone SOP RAG and persistent memory (no local fallback)")
         if not pinecone_index:
@@ -412,6 +452,7 @@ def load_config(
         langsmith_project=langsmith_project,
         langsmith_endpoint=langsmith_endpoint,
         mavsdk_address=mavsdk_address,
+        sop_store_backend=sop_store_backend,  # type: ignore[arg-type]
         max_altitude_m=safety.max_altitude_m,
         min_battery_pct=safety.min_battery_pct,
         high_risk_altitude_m=safety.high_risk_altitude_m,
