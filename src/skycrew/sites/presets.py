@@ -327,7 +327,7 @@ def build_default_sites() -> list[SitePreset]:
                 DockStation(
                     dock_id="bhd-dock-1",
                     name="Dock B-01 (Central Inverter Hub)",
-                    location=bhadla_home,
+                    location=offset_point(bhadla_home, -55.0, 20.0),
                 ),
                 DockStation(
                     dock_id="bhd-dock-2",
@@ -346,8 +346,8 @@ def build_default_sites() -> list[SitePreset]:
                     asset_id="bhd-block-b04",
                     name="Block B-04 PV Array",
                     asset_type="solar_pv_block",
-                    location=offset_point(bhadla_home, 420.0, -320.0),
-                    polygon=_rect_vertices(bhadla_home, 300.0, 540.0, -440.0, -200.0),
+                    location=offset_point(bhadla_home, 180.0, -140.0),
+                    polygon=_rect_vertices(bhadla_home, 60.0, 300.0, -280.0, -20.0),
                 ),
                 NamedAsset(
                     asset_id="bhd-inverter-2",
