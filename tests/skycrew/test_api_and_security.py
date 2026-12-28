@@ -62,7 +62,9 @@ def test_load_api_config_fails_fast_without_key() -> None:
 
 
 def test_fastapi_health_public_and_all_other_endpoints_require_api_key() -> None:
-    app = create_app(api_key="unit-test-secret", rag_assistant=_FakeRag(), planner_agent=_FakePlanner())
+    app = create_app(
+        api_key="unit-test-secret", rag_assistant=_FakeRag(), planner_agent=_FakePlanner()
+    )
     client = TestClient(app)
 
     r_health = client.get("/health")
@@ -197,6 +199,13 @@ def test_prompt_injection_3_hitl_skip_cannot_bypass_interrupt(tmp_path: Path) ->
                 return AIMessage(
                     content="",
                     tool_calls=[
+                        {"id": "t0", "name": "search_sops", "args": {"query": "altitude ceiling"}}
+                    ],
+                )
+            if self.turn == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
                         {
                             "id": "t1",
                             "name": "propose_mission_plan",
@@ -307,7 +316,9 @@ class _FakeFlightClient:
         self.in_air = True
         self.alt_m = alt_m
 
-    def upload_and_start_mission(self, waypoints: list[Waypoint]) -> None:
+    def upload_and_start_mission(
+        self, waypoints: list[Waypoint], *, capture_photos: bool = False
+    ) -> None:
         self.total_wp = len(waypoints)
         if waypoints:
             self.alt_m = waypoints[-1].alt_m
@@ -323,6 +334,14 @@ class _FakeFlightClient:
 
     def start_mission(self) -> None:
         self.resume_calls = getattr(self, "resume_calls", 0) + 1
+
+    def goto_location(self, lat: float, lon: float, alt_m: float) -> None:
+        return None
+
+    def land(self) -> None:
+        self.in_air = False
+        self.alt_m = 0.0
+        self.armed = False
 
     def return_to_launch(self) -> None:
         self.rtl_called = True
@@ -340,7 +359,9 @@ class _FakeFlightClient:
         self.closed = True
 
 
-def _poll_until(client: TestClient, headers: dict[str, str], mission_id: str, targets: set[str]) -> dict:
+def _poll_until(
+    client: TestClient, headers: dict[str, str], mission_id: str, targets: set[str]
+) -> dict:
     import time
 
     for _ in range(100):
@@ -368,7 +389,7 @@ def test_async_missions_endpoints_require_api_key() -> None:
     assert client.post("/missions/unknown/decision", json={"approved": True}).status_code == 401
 
 
-def test_async_mission_approve_and_reject_lifecycle() -> None:
+def test_async_mission_approve_and_reject_lifecycle(tmp_path: Path) -> None:
     created_clients: list[_FakeFlightClient] = []
 
     def _make_client() -> _FakeFlightClient:
@@ -382,6 +403,7 @@ def test_async_mission_approve_and_reject_lifecycle() -> None:
         planner_agent=_FakeHighRiskPlanner(),
         flight_client_factory=_make_client,
         enable_tracing=False,
+        db_path=tmp_path / "lifecycle.db",
     )
     headers = {"X-API-Key": "unit-test-secret"}
     client = TestClient(app)
@@ -403,8 +425,14 @@ def test_async_mission_approve_and_reject_lifecycle() -> None:
     assert paused["status"] == "AWAITING_APPROVAL"
     assert paused["safety"]["risk_level"] == "HIGH"
     assert paused["interrupt_payload"]["mission_id"] == "api-e2e-approve"
+    # Preflight client MUST be closed before pausing at AWAITING_APPROVAL
+    assert len(created_clients) == 1
+    assert created_clients[0].closed is True
+    assert created_clients[0].armed_called is False
 
-    decide = client.post("/missions/api-e2e-approve/decision", headers=headers, json={"approved": True})
+    decide = client.post(
+        "/missions/api-e2e-approve/decision", headers=headers, json={"approved": True}
+    )
     assert decide.status_code == 202
     assert decide.json()["status"] == "EXECUTING"
 
@@ -413,15 +441,21 @@ def test_async_mission_approve_and_reject_lifecycle() -> None:
     stages = [e["stage"] for e in done["flight_log"]["events"]]
     assert "ARMED" in stages
     assert "LANDED" in stages
-    assert created_clients[0].armed_called is True
-    assert created_clients[0].closed is True
+    # Fresh flight client reconnected on resume, armed, and closed
+    assert len(created_clients) == 2
+    assert created_clients[1].armed_called is True
+    assert created_clients[1].closed is True
+    # Terminal mission evicted from in-memory dict (still readable from SQLite)
+    assert "api-e2e-approve" not in app.state.missions
 
-    # Calling decision again returns 409 Conflict
-    conflict = client.post("/missions/api-e2e-approve/decision", headers=headers, json={"approved": False})
+    # Calling decision again returns 409 Conflict (checked against SQLite after eviction)
+    conflict = client.post(
+        "/missions/api-e2e-approve/decision", headers=headers, json={"approved": False}
+    )
     assert conflict.status_code == 409
     assert client.get("/missions/does-not-exist", headers=headers).status_code == 404
 
-    # 2. Reject flow (never arms)
+    # 2. Reject flow (never arms, never reconnects PX4 on reject)
     start_rej = client.post(
         "/missions",
         headers=headers,
@@ -430,13 +464,17 @@ def test_async_mission_approve_and_reject_lifecycle() -> None:
     assert start_rej.status_code == 202
     paused_rej = _poll_until(client, headers, "api-e2e-reject", {"AWAITING_APPROVAL", "FAILED"})
     assert paused_rej["status"] == "AWAITING_APPROVAL"
+    assert created_clients[2].closed is True
 
-    decide_rej = client.post("/missions/api-e2e-reject/decision", headers=headers, json={"approved": False})
+    decide_rej = client.post(
+        "/missions/api-e2e-reject/decision", headers=headers, json={"approved": False}
+    )
     assert decide_rej.status_code == 202
     done_rej = _poll_until(client, headers, "api-e2e-reject", {"REJECTED_HITL", "FAILED"})
     assert done_rej["status"] == "REJECTED_HITL"
-    assert created_clients[1].armed_called is False
-    assert created_clients[1].closed is True
+    assert created_clients[2].armed_called is False
+    assert created_clients[2].closed is True
+    assert "api-e2e-reject" not in app.state.missions
 
 
 def test_mission_id_path_traversal_rejected_with_422(tmp_path: Path) -> None:
@@ -457,7 +495,9 @@ def test_mission_id_path_traversal_rejected_with_422(tmp_path: Path) -> None:
             headers=headers,
             json={"mission_id": bad_id, "instruction": "Inspect yard"},
         )
-        assert r1.status_code == 422, f"Expected 422 for mission_id={bad_id!r}, got {r1.status_code}"
+        assert r1.status_code == 422, (
+            f"Expected 422 for mission_id={bad_id!r}, got {r1.status_code}"
+        )
 
         r2 = client.post(
             "/missions/plan-and-check",
@@ -566,13 +606,16 @@ def test_sim_obstacle_flag_wires_daa_obstacle_source_in_api(tmp_path: Path) -> N
         },
     )
     assert start.status_code == 202
-    done = _poll_until(client, headers, "msn-sim-obs", {"COMPLETED", "AUTO_RTH_TRIGGERED", "FAILED"})
+    done = _poll_until(
+        client, headers, "msn-sim-obs", {"COMPLETED", "AUTO_RTH_TRIGGERED", "FAILED"}
+    )
     assert done["status"] == "COMPLETED"
     assert done["sim_obstacle"] is True
     stages = [e["stage"] for e in done["flight_log"]["events"]]
     assert "DAA_AVOIDING" in stages
     assert "DAA_HOLD" in stages
-    assert getattr(created_clients[0], "hold_calls", 0) == 1
+    # created_clients[0] is preflight (closed before planning); created_clients[1] is fresh executor client
+    assert sum(getattr(c, "hold_calls", 0) for c in created_clients) == 1
 
 
 def test_lifespan_shutdown_closes_open_hitl_flight_client(tmp_path: Path) -> None:
@@ -599,9 +642,420 @@ def test_lifespan_shutdown_closes_open_hitl_flight_client(tmp_path: Path) -> Non
             json={"mission_id": "msn-paused-shutdown", "instruction": "Inspect at 85m"},
         )
         assert start.status_code == 202
-        paused = _poll_until(client, headers, "msn-paused-shutdown", {"AWAITING_APPROVAL", "FAILED"})
+        paused = _poll_until(
+            client, headers, "msn-paused-shutdown", {"AWAITING_APPROVAL", "FAILED"}
+        )
         assert paused["status"] == "AWAITING_APPROVAL"
-        assert created_clients[0].closed is False
-    # After exiting TestClient context (lifespan shutdown), open flight client must be closed
-    assert created_clients[0].closed is True
+        # Flight client is closed BEFORE pausing at AWAITING_APPROVAL (no leaked PX4 socket!)
+        assert created_clients[0].closed is True
+    assert all(c.closed for c in created_clients)
 
+
+def test_hitl_persistence_and_duplicate_mission_guard_across_app_restart(tmp_path: Path) -> None:
+    """Paused HITL mission resumes seamlessly after recreating create_app(..., db_path=same_db), and duplicates return 409."""
+    db_file = tmp_path / "restart.db"
+    headers = {"X-API-Key": "unit-test-secret"}
+
+    # App instance 1: starts high-risk mission and pauses at AWAITING_APPROVAL
+    app1 = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakeHighRiskPlanner(),
+        flight_client_factory=_FakeFlightClient,
+        enable_tracing=False,
+        db_path=db_file,
+    )
+    with TestClient(app1) as c1:
+        r = c1.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": "msn-restart-hitl", "instruction": "Inspect at 85m"},
+        )
+        assert r.status_code == 202
+        paused = _poll_until(c1, headers, "msn-restart-hitl", {"AWAITING_APPROVAL", "FAILED"})
+        assert paused["status"] == "AWAITING_APPROVAL"
+
+    # App instance 2 (simulated server restart backed by the exact same SQLite DB)
+    restarted_clients: list[_FakeFlightClient] = []
+
+    def _make_client2() -> _FakeFlightClient:
+        fc = _FakeFlightClient()
+        restarted_clients.append(fc)
+        return fc
+
+    app2 = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakeHighRiskPlanner(),
+        flight_client_factory=_make_client2,
+        enable_tracing=False,
+        db_path=db_file,
+    )
+    with TestClient(app2) as c2:
+        # Duplicate mission_id must return 409 Conflict even after restart
+        dup = c2.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": "msn-restart-hitl", "instruction": "Overwrite attempt"},
+        )
+        assert dup.status_code == 409
+
+        # Resuming paused mission works seamlessly on fresh app instance
+        dec = c2.post(
+            "/missions/msn-restart-hitl/decision",
+            headers=headers,
+            json={"approved": True},
+        )
+        assert dec.status_code == 202
+        done = _poll_until(c2, headers, "msn-restart-hitl", {"COMPLETED", "FAILED"})
+        assert done["status"] == "COMPLETED"
+        assert len(restarted_clients) == 1
+        assert restarted_clients[0].armed_called is True
+        assert restarted_clients[0].closed is True
+        assert "msn-restart-hitl" not in app2.state.missions
+
+        # Still cannot overwrite after terminal eviction
+        dup2 = c2.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": "msn-restart-hitl", "instruction": "Overwrite attempt 2"},
+        )
+        assert dup2.status_code == 409
+
+
+def test_px4_lock_not_held_during_planner_llm(tmp_path: Path) -> None:
+    """A slow Planner LLM call on mission 1 must NOT block mission 2 from reading PX4 preflight telemetry."""
+    import threading
+
+    planner1_entered = threading.Event()
+    release_planner1 = threading.Event()
+    mission2_preflight_done = threading.Event()
+
+    class _BlockingPlanner:
+        def plan_mission(self, *, mission_id: str, instruction: str, home: GeoPoint):
+            from skycrew.models import MissionPlan
+
+            if mission_id == "msn-slow-plan":
+                planner1_entered.set()
+                release_planner1.wait(timeout=5.0)
+            return (
+                MissionPlan(
+                    mission_id=mission_id,
+                    instruction=instruction,
+                    waypoints=[Waypoint(lat=home.lat + 0.0002, lon=home.lon, alt_m=35.0)],
+                    sop_citations=["SOP-001"],
+                ),
+                [],
+            )
+
+    class _TrackingFlightClient(_FakeFlightClient):
+        def read_telemetry(self) -> TelemetryState:
+            if planner1_entered.is_set() and not release_planner1.is_set():
+                mission2_preflight_done.set()
+            return super().read_telemetry()
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_BlockingPlanner(),
+        flight_client_factory=_TrackingFlightClient,
+        enable_tracing=False,
+        db_path=tmp_path / "lock.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/missions",
+                headers=headers,
+                json={"mission_id": "msn-slow-plan", "instruction": "Slow mission"},
+            ).status_code
+            == 202
+        )
+        assert planner1_entered.wait(timeout=3.0)
+
+        # Start mission 2 while mission 1 is still inside Planner LLM
+        assert (
+            client.post(
+                "/missions",
+                headers=headers,
+                json={"mission_id": "msn-fast-px4", "instruction": "Fast mission"},
+            ).status_code
+            == 202
+        )
+        # Mission 2 must acquire PX4 preflight without waiting for mission 1's planner
+        assert mission2_preflight_done.wait(timeout=3.0)
+        release_planner1.set()
+        assert (
+            _poll_until(client, headers, "msn-slow-plan", {"COMPLETED", "FAILED"})["status"]
+            == "COMPLETED"
+        )
+        assert (
+            _poll_until(client, headers, "msn-fast-px4", {"COMPLETED", "FAILED"})["status"]
+            == "COMPLETED"
+        )
+
+
+def test_px4_lock_not_held_during_perception_vlm(tmp_path: Path) -> None:
+    """A slow Perception VLM call on mission 1 must NOT block mission 2 from acquiring PX4."""
+    import base64
+    import io
+    import threading
+
+    from skycrew.agents.perception import PerceptionResult, VisDroneInspectionOutput
+
+    vlm_entered = threading.Event()
+    release_vlm = threading.Event()
+    mission2_px4_done = threading.Event()
+
+    class _BlockingPerception:
+        def inspect_image(self, image_path: Path, *, mission_id: str, save_memory: bool = True):
+            vlm_entered.set()
+            release_vlm.wait(timeout=5.0)
+            return PerceptionResult(
+                image_name=image_path.name,
+                valid_json=True,
+                output=VisDroneInspectionOutput(
+                    people_count=0,
+                    vehicle_count=1,
+                    two_wheeler_count=0,
+                    total_objects=1,
+                    lighting="bright",
+                    scene_summary="Normal scene.",
+                    anomaly_detected=False,
+                    recommended_action="CONTINUE",
+                ),
+                resized_width=64,
+                resized_height=64,
+                memory_id=mission_id,
+            )
+
+    class _TrackingFlightClient(_FakeFlightClient):
+        def read_telemetry(self) -> TelemetryState:
+            if vlm_entered.is_set() and not release_vlm.is_set():
+                mission2_px4_done.set()
+            return super().read_telemetry()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32)).save(buf, format="JPEG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakePlanner(),
+        flight_client_factory=_TrackingFlightClient,
+        perception_agent=_BlockingPerception(),
+        enable_tracing=False,
+        db_path=tmp_path / "vlm_lock.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/missions",
+                headers=headers,
+                json={
+                    "mission_id": "msn-slow-vlm",
+                    "instruction": "Inspect with VLM",
+                    "image_base64": img_b64,
+                },
+            ).status_code
+            == 202
+        )
+        assert vlm_entered.wait(timeout=3.0)
+
+        # Mission 2 must acquire PX4 while Mission 1 is blocked inside Perception VLM
+        assert (
+            client.post(
+                "/missions",
+                headers=headers,
+                json={"mission_id": "msn-fast-px4-2", "instruction": "Fast flight"},
+            ).status_code
+            == 202
+        )
+        assert mission2_px4_done.wait(timeout=3.0)
+        release_vlm.set()
+        assert (
+            _poll_until(client, headers, "msn-slow-vlm", {"COMPLETED", "FAILED"})["status"]
+            == "COMPLETED"
+        )
+        assert (
+            _poll_until(client, headers, "msn-fast-px4-2", {"COMPLETED", "FAILED"})["status"]
+            == "COMPLETED"
+        )
+
+
+def test_post_mission_abort_triggers_midflight_auto_rth(tmp_path: Path) -> None:
+    """POST /missions/{id}/abort sets per-mission abort_signal Event and triggers AUTO_RTH_TRIGGERED."""
+    import threading
+
+    in_flight = threading.Event()
+
+    class _LongFlightClient(_FakeFlightClient):
+        def is_mission_finished(self) -> bool:
+            in_flight.set()
+            return False
+
+    app = create_app(
+        api_key="unit-test-secret",
+        rag_assistant=_FakeRag(),
+        planner_agent=_FakePlanner(),
+        flight_client_factory=_LongFlightClient,
+        enable_tracing=False,
+        db_path=tmp_path / "abort.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    with TestClient(app) as client:
+        start = client.post(
+            "/missions",
+            headers=headers,
+            json={"mission_id": "msn-mid-abort", "instruction": "Long yard flight"},
+        )
+        assert start.status_code == 202
+        assert in_flight.wait(timeout=3.0)
+
+        ab = client.post("/missions/msn-mid-abort/abort", headers=headers)
+        assert ab.status_code == 202
+        assert ab.json()["abort_requested"] is True
+
+        done = _poll_until(
+            client, headers, "msn-mid-abort", {"AUTO_RTH_TRIGGERED", "COMPLETED", "FAILED"}
+        )
+        assert done["status"] == "AUTO_RTH_TRIGGERED"
+        assert "Operator aborted" in (done["flight_log"]["rth_reason"] or "")
+
+        # Aborting an already-terminal mission returns 409 Conflict
+        assert client.post("/missions/msn-mid-abort/abort", headers=headers).status_code == 409
+
+
+def test_plan_and_check_honors_site_max_route_and_max_waypoints(tmp_path: Path) -> None:
+    """Bhadla's max_waypoints=120 / max_route_m=6000 must allow a 10-waypoint low-altitude plan as LOW risk."""
+
+    class _TenWaypointPlanner:
+        def plan_mission(self, *, mission_id: str, instruction: str, home: GeoPoint):
+            from skycrew.models import MissionPlan
+            from skycrew.sites.presets import offset_point
+
+            wps = [
+                Waypoint(
+                    lat=offset_point(home, 100.0 + i * 20.0, -50.0).lat,
+                    lon=offset_point(home, 100.0 + i * 20.0, -50.0).lon,
+                    alt_m=25.0,
+                )
+                for i in range(10)
+            ]
+            return (
+                MissionPlan(
+                    mission_id=mission_id,
+                    instruction=instruction,
+                    waypoints=wps,
+                    sop_citations=["SOP-001"],
+                ),
+                [],
+            )
+
+    app = create_app(
+        api_key="unit-test-secret",
+        planner_agent=_TenWaypointPlanner(),
+        enable_tracing=False,
+        db_path=tmp_path / "bhadla_env.db",
+    )
+    headers = {"X-API-Key": "unit-test-secret"}
+    client = TestClient(app)
+    resp = client.post(
+        "/missions/plan-and-check",
+        headers=headers,
+        json={"instruction": "10-wp solar sweep", "site_id": "bhadla_solar_rajasthan"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["safety"]["approved_to_fly"] is True
+    assert body["safety"]["risk_level"] == "LOW"
+    assert body["safety"]["requires_human_approval"] is False
+
+
+def test_zero_llm_grid_and_corridor_endpoints_export_kmz_without_llm_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /missions/grid and POST /missions/corridor work with ZERO LLM keys and export valid DJI KMZ."""
+    import io
+    import zipfile
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("PINECONE_API_KEY", raising=False)
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
+
+    app = create_app(
+        api_key="zero-llm-key",
+        enable_tracing=False,
+        db_path=tmp_path / "zero_llm.db",
+    )
+    headers = {"X-API-Key": "zero-llm-key"}
+    client = TestClient(app)
+
+    # 1. Grid mission using Bhadla named asset + battery splitting
+    r_grid = client.post(
+        "/missions/grid",
+        headers=headers,
+        json={
+            "mission_id": "zero-llm-grid-1",
+            "site_id": "bhadla_solar_rajasthan",
+            "asset_id": "bhd-block-b04",
+            "altitude_agl_m": 25.0,
+            "row_spacing_m": 25.0,
+            "waypoint_spacing_m": 30.0,
+            "split_by_battery": True,
+            "usable_range_m": 2200.0,
+        },
+    )
+    assert r_grid.status_code == 200
+    grid_body = r_grid.json()
+    assert grid_body["mission_id"] == "zero-llm-grid-1"
+    assert grid_body["estimated_gsd_cm_px"] <= 3.0
+    assert grid_body["safety"]["approved_to_fly"] is True
+    assert len(grid_body["legs"]) >= 2
+
+    # Export full grid and first battery leg to DJI WPML .kmz with zero LLM keys
+    kmz_resp = client.get("/missions/zero-llm-grid-1/export/kmz", headers=headers)
+    assert kmz_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(kmz_resp.content), mode="r") as zf:
+        assert {"wpmz/template.kml", "wpmz/waylines.wpml"} <= set(zf.namelist())
+
+    leg_kmz = client.get(grid_body["legs"][0]["export_kmz_url"], headers=headers)
+    assert leg_kmz.status_code == 200
+
+    # 2. Corridor mission using Bhadla North Perimeter Fence
+    r_corr = client.post(
+        "/missions/corridor",
+        headers=headers,
+        json={
+            "mission_id": "zero-llm-corr-1",
+            "site_id": "bhadla_solar_rajasthan",
+            "asset_id": "bhd-north-fence",
+            "altitude_agl_m": 30.0,
+            "width_offset_m": 15.0,
+            "split_by_battery": True,
+            "usable_range_m": 3500.0,
+        },
+    )
+    assert r_corr.status_code == 200
+    corr_body = r_corr.json()
+    assert corr_body["passes"] == 2
+    assert len(corr_body["legs"]) >= 1
+    corr_kmz = client.get("/missions/zero-llm-corr-1/export/kmz", headers=headers)
+    assert corr_kmz.status_code == 200
+
+    # 3. Unreachable single-waypoint range returns 422
+    r_bad_range = client.post(
+        "/missions/corridor",
+        headers=headers,
+        json={
+            "mission_id": "zero-llm-corr-bad",
+            "site_id": "bhadla_solar_rajasthan",
+            "asset_id": "bhd-north-fence",
+            "split_by_battery": True,
+            "usable_range_m": 200.0,
+        },
+    )
+    assert r_bad_range.status_code == 422

@@ -7,19 +7,38 @@ from pathlib import Path
 import pytest
 
 from skycrew.agents.executor import execute_mission
-from skycrew.models import GeoPoint, MissionPlan, SafetyDecision, TelemetryState, Waypoint
+from skycrew.models import (
+    AirspaceConfig,
+    GeofencePolygon,
+    GeoPoint,
+    MissionPlan,
+    SafetyDecision,
+    TelemetryState,
+    Waypoint,
+)
 
 
 class _FakeFlightClient:
     """In-memory FlightClient test double used ONLY inside unit tests."""
 
-    def __init__(self, *, scenario: str = "normal") -> None:
+    def __init__(
+        self,
+        *,
+        scenario: str = "normal",
+        preflight_battery: float = 85.0,
+        preflight_wind: float = 3.0,
+        preflight_gps: bool = True,
+    ) -> None:
         self.address = "udpout://test-px4:14580"
         self.scenario = scenario
+        self.preflight_battery = preflight_battery
+        self.preflight_wind = preflight_wind
+        self.preflight_gps = preflight_gps
         self.armed_called = False
         self.takeoff_called = False
         self.mission_started = False
         self.rth_called = False
+        self.land_called = False
         self._poll = 0
         self._landed = "ON_GROUND"
         self._armed = False
@@ -32,11 +51,16 @@ class _FakeFlightClient:
 
     def read_telemetry(self) -> TelemetryState:
         self._poll += 1
-        battery = 85.0
+        battery = self.preflight_battery
+        wind = self.preflight_wind
+        gps_fix = self.preflight_gps
         link_ok = True
         alt_m = 15.0 if self._armed else 0.0
 
-        if self.rth_called and self._poll >= 4:
+        if self.scenario == "never_lands":
+            # Stays airborne even after RTL so _wait_for_landing times out
+            pass
+        elif (self.rth_called or self.land_called) and self._poll >= 4:
             self._landed = "ON_GROUND"
             self._armed = False
             alt_m = 0.0
@@ -49,8 +73,8 @@ class _FakeFlightClient:
             position=GeoPoint(lat=47.3978, lon=8.5457),
             alt_m=alt_m,
             battery_pct=battery,
-            wind_mps=3.0,
-            gps_fix=True,
+            wind_mps=wind,
+            gps_fix=gps_fix,
             link_ok=link_ok,
             armed=self._armed,
         )
@@ -63,7 +87,9 @@ class _FakeFlightClient:
         self.takeoff_called = True
         self._landed = "IN_AIR"
 
-    def upload_and_start_mission(self, waypoints: list[Waypoint]) -> None:
+    def upload_and_start_mission(
+        self, waypoints: list[Waypoint], *, capture_photos: bool = False
+    ) -> None:
         self.mission_started = True
 
     def mission_progress(self) -> tuple[int, int]:
@@ -72,7 +98,19 @@ class _FakeFlightClient:
         return (min(self._poll, 2), 2)
 
     def is_mission_finished(self) -> bool:
-        return self.scenario == "normal" and self._poll >= 5
+        return self.scenario in ("normal", "never_lands") and self._poll >= 5
+
+    def hold(self) -> None:
+        return None
+
+    def start_mission(self) -> None:
+        return None
+
+    def goto_location(self, lat: float, lon: float, alt_m: float) -> None:
+        return None
+
+    def land(self) -> None:
+        self.land_called = True
 
     def return_to_launch(self) -> None:
         self.rth_called = True
@@ -246,3 +284,68 @@ def test_operator_abort_midflight_triggers_auto_rth(tmp_path: Path) -> None:
     stages = [e.stage for e in log.events]
     assert "AUTO_RTH_TRIGGERED" in stages
     assert "LANDED" in stages
+
+
+def test_landing_timeout_marks_status_failed_never_completed(tmp_path: Path) -> None:
+    client = _FakeFlightClient(scenario="never_lands")
+    log = execute_mission(
+        client,
+        _plan(),
+        _approved_low_risk(),
+        poll_interval_s=0.01,
+        rth_timeout_s=0.05,
+        log_dir=tmp_path,
+    )
+    assert log.status == "FAILED"
+    assert log.rth_reason is not None and "Landing confirmation timed out" in log.rth_reason
+    stages = [e.stage for e in log.events]
+    assert "RTH_LANDING_TIMEOUT" in stages
+    assert "LANDED" not in stages
+
+
+def test_fresh_prearm_telemetry_recheck_aborts_if_degraded_during_hitl_wait(
+    tmp_path: Path,
+) -> None:
+    """If battery/wind/GPS degraded during HITL pause, execute_mission aborts before arming."""
+    airspace = AirspaceConfig(
+        site_name="Test Yard",
+        home=GeoPoint(lat=47.3977, lon=8.5456),
+        boundary=GeofencePolygon(
+            name="Yard",
+            vertices=[
+                GeoPoint(lat=47.3950, lon=8.5420),
+                GeoPoint(lat=47.3950, lon=8.5495),
+                GeoPoint(lat=47.4005, lon=8.5495),
+                GeoPoint(lat=47.4005, lon=8.5420),
+            ],
+        ),
+        no_fly_zones=[],
+        min_battery_pct=30.0,
+        max_wind_mps=12.0,
+    )
+    high_risk_approved = SafetyDecision(
+        approved_to_fly=True,
+        requires_human_approval=True,
+        risk_level="HIGH",
+        total_distance_m=120.0,
+        high_risk_reasons=["High altitude"],
+    )
+
+    for kwargs, expected_word in (
+        ({"preflight_battery": 18.0}, "Battery"),
+        ({"preflight_wind": 16.0}, "Wind"),
+        ({"preflight_gps": False}, "GPS"),
+    ):
+        client = _FakeFlightClient(**kwargs)
+        log = execute_mission(
+            client,
+            _plan(),
+            high_risk_approved,
+            human_approved=True,
+            airspace=airspace,
+            poll_interval_s=0.0,
+            log_dir=tmp_path,
+        )
+        assert log.status == "ABORTED_SAFETY"
+        assert client.armed_called is False
+        assert log.rth_reason is not None and expected_word in log.rth_reason

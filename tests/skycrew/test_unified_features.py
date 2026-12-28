@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from skycrew.api import create_app
@@ -27,7 +30,9 @@ class _StubPlanner:
                 instruction=instruction,
                 waypoints=[
                     Waypoint(lat=home.lat + 0.0003, lon=home.lon, alt_m=40.0, action="INSPECT"),
-                    Waypoint(lat=home.lat + 0.0003, lon=home.lon + 0.0003, alt_m=40.0, action="HOVER"),
+                    Waypoint(
+                        lat=home.lat + 0.0003, lon=home.lon + 0.0003, alt_m=40.0, action="HOVER"
+                    ),
                 ],
                 sop_citations=["SOP-001"],
                 rationale="Within operational perimeter and below 80m HITL threshold.",
@@ -241,10 +246,18 @@ def test_api_sites_audit_exports_and_root_descriptor(tmp_path: Path) -> None:
     store.close()
 
     assert len(client.get("/missions", headers=headers).json()) >= 1
-    assert client.get("/missions/msn-api-exp/export/qgc", headers=headers).json()["fileType"] == "Plan"
+    assert (
+        client.get("/missions/msn-api-exp/export/qgc", headers=headers).json()["fileType"] == "Plan"
+    )
     assert "QGC WPL 110" in client.get("/missions/msn-api-exp/export/wpl", headers=headers).text
-    assert client.get("/missions/msn-api-exp/export/geojson", headers=headers).json()["type"] == "FeatureCollection"
-    assert client.get("/missions/msn-api-exp/export/ros2", headers=headers).json()["ros2_msg_type"] == "nav_msgs/msg/Path"
+    assert (
+        client.get("/missions/msn-api-exp/export/geojson", headers=headers).json()["type"]
+        == "FeatureCollection"
+    )
+    assert (
+        client.get("/missions/msn-api-exp/export/ros2", headers=headers).json()["ros2_msg_type"]
+        == "nav_msgs/msg/Path"
+    )
     assert client.get("/missions/msn-api-exp/export/bad", headers=headers).status_code == 400
 
     ledger = client.get("/audit/ledger", headers=headers).json()
@@ -266,5 +279,85 @@ def test_api_sites_audit_exports_and_root_descriptor(tmp_path: Path) -> None:
 
     deleted = client.delete("/sites/mojave_solar/nfz/API Temp Crane NFZ", headers=headers)
     assert deleted.status_code == 200
-    assert all(z["name"] != "API Temp Crane NFZ" for z in deleted.json()["airspace"]["no_fly_zones"])
+    assert all(
+        z["name"] != "API Temp Crane NFZ" for z in deleted.json()["airspace"]["no_fly_zones"]
+    )
     assert client.get("/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_storage_hardening_busy_timeout_unique_prev_hash_migration_and_concurrency(
+    tmp_path: Path,
+) -> None:
+    # 1. Legacy database created without UNIQUE(prev_hash) migrates cleanly
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE audit_ledger (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            mission_id TEXT,
+            actor TEXT NOT NULL,
+            detail_json TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = SkyCrewStore(legacy_db)
+    try:
+        # PRAGMA busy_timeout == 5000
+        busy_timeout = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert int(busy_timeout) == 5000
+
+        # Append an entry then confirm UNIQUE(prev_hash) blocks duplicate prev_hash
+        e1 = store.append_audit("TEST_EVENT", actor="tester")
+        with pytest.raises(sqlite3.IntegrityError):
+            store._conn.execute(
+                """
+                INSERT INTO audit_ledger (timestamp, event_type, mission_id, actor, detail_json, prev_hash, entry_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    e1["timestamp"],
+                    "FORK_EVENT",
+                    None,
+                    "attacker",
+                    "{}",
+                    e1["prev_hash"],
+                    "deadbeef" * 8,
+                ),
+            )
+
+        # Concurrent audit appends + concurrent add_nfz/remove_nfz preserve valid chain & consistency
+        def _append_worker(idx: int) -> None:
+            store.append_audit("CONCURRENT_EVT", mission_id=f"m-{idx}", actor="worker")
+
+        def _nfz_worker(idx: int) -> None:
+            nfz = GeofencePolygon(
+                name=f"Concurrent NFZ {idx}",
+                vertices=[
+                    GeoPoint(lat=47.3970, lon=8.5450),
+                    GeoPoint(lat=47.3970, lon=8.5455),
+                    GeoPoint(lat=47.3975, lon=8.5455),
+                ],
+            )
+            store.add_nfz("px4_sitl_yard", nfz)
+            store.remove_nfz("px4_sitl_yard", nfz.name)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_append_worker, i) for i in range(12)] + [
+                pool.submit(_nfz_worker, i) for i in range(6)
+            ]
+            for fut in futs:
+                fut.result()
+
+        check = store.verify_audit_chain()
+        assert check["valid"] is True
+        assert check["checked_entries"] == 13
+    finally:
+        store.close()

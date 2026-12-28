@@ -14,7 +14,7 @@ import io
 import sys
 import time
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from google import genai
@@ -28,7 +28,7 @@ from skycrew.config import (
     LlmConfig,
     TracingConfig,
     load_llm_config,
-    load_tracing_config,
+    load_optional_tracing_config,
     load_vision_config,
     verify_langsmith_connection,
 )
@@ -87,12 +87,15 @@ class PerceptionResult(BaseModel):
 class VisionModelCaller(Protocol):
     """Minimal VLM interface for real GeminiVisionCaller and unit-test doubles."""
 
-    def inspect_bytes(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[str, int | None, int | None]: ...
+    def inspect_bytes(
+        self, image_bytes: bytes, mime_type: str = "image/jpeg"
+    ) -> tuple[str, int | None, int | None]: ...
 
 
 def get_process_rss_mb() -> float:
     """Return current Python client Resident Set Size (RSS) in MB (cross-platform)."""
     if sys.platform == "win32":
+
         class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
             _fields_ = [
                 ("cb", ctypes.wintypes.DWORD),
@@ -121,19 +124,27 @@ def get_process_rss_mb() -> float:
         if kernel32.K32GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):
             return round(counters.WorkingSetSize / (1024 * 1024), 2)
         raise RuntimeError("K32GetProcessMemoryInfo failed to read process RSS.")
-    status_path = Path("/proc/self/status")
-    if status_path.exists():
-        for line in status_path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("VmRSS:"):
-                kb = int(line.split()[1])
-                return round(kb / 1024.0, 2)
+    if sys.platform == "darwin":
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(rss / (1024.0 * 1024.0), 2)
+    if sys.platform.startswith("linux"):
+        status_path = Path("/proc/self/status")
+        if status_path.exists():
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024.0, 2)
     import resource
 
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(rss / 1024.0, 2)
 
 
-def prepare_image_bytes(image_path: Path, max_dim: int = MAX_IMAGE_DIM) -> tuple[bytes, tuple[int, int]]:
+def prepare_image_bytes(
+    image_path: Path, max_dim: int = MAX_IMAGE_DIM
+) -> tuple[bytes, tuple[int, int]]:
     """Load an aerial image and resize deterministically to max side <= max_dim."""
     if not image_path.exists():
         raise PerceptionError(f"Aerial image not found: {image_path}")
@@ -202,13 +213,15 @@ class GeminiVisionCaller:
                 if idx >= len(self.retry_delays_s) or not _is_retryable_error(exc):
                     raise PerceptionError(f"Gemini VLM transport call failed: {exc}") from exc
                 wait_s = self.retry_delays_s[idx]
-                print(f"[GeminiVisionCaller] Rate-limit/transient error; retrying in {wait_s:.0f}s ...")
+                print(
+                    f"[GeminiVisionCaller] Rate-limit/transient error; retrying in {wait_s:.0f}s ..."
+                )
                 time.sleep(wait_s)
         raise PerceptionError(f"Gemini VLM failed after retries: {last_exc}")
 
 
 class AerialVlmOutput(BaseModel):
-    """Schema expected from the remote aerial-vlm /v1/analyze service (ignores extra metadata)."""
+    """Structured aerial count output embedded in aerial-vlm /v1/triage responses."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -219,15 +232,41 @@ class AerialVlmOutput(BaseModel):
     lighting: Literal["bright", "darker", "uncertain"]
 
 
+class AerialVlmTriageOutput(BaseModel):
+    """Schema expected from the remote aerial-vlm POST /v1/triage endpoint."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    severity: Literal["CLEAR", "ADVISORY", "CRITICAL"]
+    headline: str = Field(..., min_length=1)
+    operator_action: str = Field(..., min_length=1)
+    counts: AerialVlmOutput
+    findings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+_TRIAGE_ACTION_MAP: dict[str, Literal["CONTINUE", "INVESTIGATE", "ALERT_OPERATOR"]] = {
+    "CLEAR": "CONTINUE",
+    "LOG_ONLY": "CONTINUE",
+    "ADVISORY": "INVESTIGATE",
+    "VERIFY_FEED": "INVESTIGATE",
+    "CREATE_CMMS_WORK_ORDER": "INVESTIGATE",
+    "CRITICAL": "ALERT_OPERATOR",
+    "DISPATCH_SECURITY": "ALERT_OPERATOR",
+    "ISOLATE_AND_DISPATCH_CREW": "ALERT_OPERATOR",
+}
+
+
 class RemoteAerialVlmClient:
-    """VisionModelCaller that posts frames to an external aerial-vlm /v1/analyze service."""
+    """VisionModelCaller that posts frames to an external aerial-vlm POST /v1/triage service."""
 
     def __init__(
         self,
         base_url: str,
         *,
         api_key: str | None = None,
-        timeout_s: float = 30.0,
+        zone_type: str = "restricted_perimeter",
+        timeout_s: float = 60.0,
+        retry_delays_s: tuple[float, ...] = (1.0, 2.0, 4.0),
         http_client: httpx.Client | None = None,
     ) -> None:
         cleaned = base_url.strip().rstrip("/")
@@ -235,30 +274,78 @@ class RemoteAerialVlmClient:
             raise PerceptionError("AERIAL_VLM_URL cannot be empty.")
         self.base_url = cleaned
         self.api_key = api_key.strip() if api_key and api_key.strip() else None
-        self.timeout_s = timeout_s
+        self.zone_type = zone_type.strip() or "restricted_perimeter"
+        self.timeout_s = float(timeout_s)
+        self.retry_delays_s = retry_delays_s
         self._http_client = http_client
+
+    def _post_triage(
+        self,
+        url: str,
+        files: dict[str, Any],
+        data: dict[str, str],
+        headers: dict[str, str],
+    ) -> httpx.Response:
+        attempts = len(self.retry_delays_s) + 1
+        last_exc: Exception | None = None
+        for idx in range(attempts):
+            try:
+                if self._http_client is not None:
+                    post_kwargs: dict[str, Any] = {
+                        "files": files,
+                        "data": data,
+                        "headers": headers,
+                    }
+                    if not hasattr(self._http_client, "app"):
+                        post_kwargs["timeout"] = self.timeout_s
+                    resp = self._http_client.post(url, **post_kwargs)
+                else:
+                    with httpx.Client(timeout=self.timeout_s) as client:
+                        resp = client.post(url, files=files, data=data, headers=headers)
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                if idx < len(self.retry_delays_s):
+                    time.sleep(self.retry_delays_s[idx])
+                    continue
+                raise PerceptionError(f"AerialVLM request timed out: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise PerceptionError(f"AerialVLM request failed: {exc}") from exc
+
+            if resp.status_code == 503 and idx < len(self.retry_delays_s):
+                delay = self.retry_delays_s[idx]
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after is not None:
+                    try:
+                        parsed_ra = float(retry_after)
+                        if parsed_ra >= 0.0:
+                            delay = min(delay, parsed_ra) if delay == 0.0 else min(parsed_ra, 10.0)
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                continue
+            return resp
+        raise PerceptionError(f"AerialVLM failed after retries: {last_exc}")
 
     def inspect_bytes(
         self,
         image_bytes: bytes,
         mime_type: str = "image/jpeg",
+        *,
+        zone_type: str | None = None,
     ) -> tuple[str, int | None, int | None]:
-        url = f"{self.base_url}/v1/analyze"
+        url = f"{self.base_url}/v1/triage"
         files = {"file": ("frame.jpg", image_bytes, mime_type)}
+        data = {"zone_type": (zone_type or self.zone_type).strip() or "restricted_perimeter"}
         headers = {"X-API-Key": self.api_key} if self.api_key else {}
         t0 = time.perf_counter()
-        try:
-            if self._http_client is not None:
-                resp = self._http_client.post(
-                    url, files=files, headers=headers, timeout=self.timeout_s
-                )
-            else:
-                with httpx.Client(timeout=self.timeout_s) as client:
-                    resp = client.post(url, files=files, headers=headers)
-        except httpx.HTTPError as exc:
-            raise PerceptionError(f"AerialVLM request failed: {exc}") from exc
-
+        resp = self._post_triage(url, files, data, headers)
         latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        # HTTP 422 from aerial-vlm signals malformed VLM JSON; return cleanly so
+        # PerceptionAgent records valid_json=False instead of crashing.
+        if resp.status_code == 422:
+            return resp.text, None, None
+
         if resp.status_code < 200 or resp.status_code >= 300:
             raise PerceptionError(f"AerialVLM returned HTTP {resp.status_code}: {resp.text}")
 
@@ -271,25 +358,32 @@ class RemoteAerialVlmClient:
         )
 
         try:
-            parsed = AerialVlmOutput.model_validate_json(resp.text)
+            triage = AerialVlmTriageOutput.model_validate_json(resp.text)
         except (ValidationError, ValueError):
             return resp.text, None, None
 
-        anomaly_detected = parsed.total_objects >= 40
-        recommended_action: Literal["CONTINUE", "INSPECT_AND_HOLD"] = (
-            "INSPECT_AND_HOLD" if anomaly_detected else "CONTINUE"
+        counts = triage.counts
+        anomaly_detected = triage.severity != "CLEAR"
+        recommended_action = _TRIAGE_ACTION_MAP.get(
+            triage.severity,
+            _TRIAGE_ACTION_MAP.get(triage.operator_action, "INVESTIGATE"),
+        )
+        scene_summary = (
+            triage.headline
+            if len(triage.headline.strip()) >= 3
+            else (
+                f"AerialVLM detected {counts.total_objects} objects "
+                f"({counts.people_count} people, {counts.vehicle_count} vehicles, "
+                f"{counts.two_wheeler_count} two-wheelers) in {counts.lighting} lighting."
+            )
         )
         mapped = VisDroneInspectionOutput(
-            people_count=parsed.people_count,
-            vehicle_count=parsed.vehicle_count,
-            two_wheeler_count=parsed.two_wheeler_count,
-            total_objects=parsed.total_objects,
-            lighting=parsed.lighting,
-            scene_summary=(
-                f"AerialVLM detected {parsed.total_objects} objects "
-                f"({parsed.people_count} people, {parsed.vehicle_count} vehicles, "
-                f"{parsed.two_wheeler_count} two-wheelers) in {parsed.lighting} lighting."
-            ),
+            people_count=counts.people_count,
+            vehicle_count=counts.vehicle_count,
+            two_wheeler_count=counts.two_wheeler_count,
+            total_objects=counts.total_objects,
+            lighting=counts.lighting,
+            scene_summary=scene_summary,
             anomaly_detected=anomaly_detected,
             recommended_action=recommended_action,
         )
@@ -316,22 +410,26 @@ class PerceptionAgent:
                 vision_caller = RemoteAerialVlmClient(
                     base_url=vision_cfg.aerial_vlm_url,
                     api_key=vision_cfg.aerial_vlm_api_key,
+                    timeout_s=vision_cfg.aerial_vlm_timeout_s,
                 )
             else:
                 cfg = llm_cfg or load_llm_config()
-                vision_caller = GeminiVisionCaller(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+                vision_caller = GeminiVisionCaller(
+                    api_key=cfg.gemini_api_key, model=cfg.gemini_model
+                )
         self.vision_caller = vision_caller
         self.store = store
         self._ls_project = "skycrew"
         self._ls_client = langsmith_client
         if self._ls_client is None and verify_tracing:
-            t_cfg = tracing_cfg or load_tracing_config()
-            verify_langsmith_connection(t_cfg)
-            self._ls_project = t_cfg.langsmith_project
-            self._ls_client = LangSmithClient(
-                api_key=t_cfg.langsmith_api_key,
-                api_url=t_cfg.langsmith_endpoint,
-            )
+            t_cfg = tracing_cfg or load_optional_tracing_config()
+            if t_cfg is not None:
+                verify_langsmith_connection(t_cfg)
+                self._ls_project = t_cfg.langsmith_project
+                self._ls_client = LangSmithClient(
+                    api_key=t_cfg.langsmith_api_key,
+                    api_url=t_cfg.langsmith_endpoint,
+                )
 
     def _inspect_impl(
         self,
@@ -347,7 +445,9 @@ class PerceptionAgent:
 
         img_bytes, (w, h) = prepare_image_bytes(image_path, max_dim=max_dim)
         t0 = time.perf_counter()
-        raw_text, in_tok, out_tok = self.vision_caller.inspect_bytes(img_bytes, mime_type="image/jpeg")
+        raw_text, in_tok, out_tok = self.vision_caller.inspect_bytes(
+            img_bytes, mime_type="image/jpeg"
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # Strict single-pass validation: zero silent JSON-repair retries

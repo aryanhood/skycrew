@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -15,7 +15,9 @@ from dynamic_envelope import (
 )
 from dynamic_envelope import (
     DronePose,
+    LandingPad,
     ObstacleTrack,
+    compute_rejoin_leg,
     evaluate_envelope,
 )
 from dynamic_envelope import (
@@ -26,7 +28,7 @@ from dynamic_envelope import (
 )
 from pydantic import BaseModel, Field
 
-from skycrew.agents.safety import haversine_m
+from skycrew.agents.safety import evaluate_safety, haversine_m
 from skycrew.models import (
     AirspaceConfig,
     GeoPoint,
@@ -39,6 +41,15 @@ from skycrew.sim.mavsdk_client import FlightClient
 
 _EARTH_RADIUS_M = 6_371_000.0
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]")
+_GOTO_DAA_ACTIONS = frozenset(
+    {
+        "LATERAL_DETOUR_RIGHT",
+        "LATERAL_DETOUR_LEFT",
+        "VERTICAL_CLIMB",
+        "ALTITUDE_STEP_DOWN",
+        "DIVERT_ALTERNATE_PAD",
+    }
+)
 
 
 def _sanitize_mission_id(mission_id: str) -> str:
@@ -107,7 +118,9 @@ def _to_daa_airspace(
     )
 
 
-def make_simulated_obstacle_source(home: GeoPoint) -> Callable[[TelemetryState], list[ObstacleTrack]]:
+def make_simulated_obstacle_source(
+    home: GeoPoint,
+) -> Callable[[TelemetryState], list[ObstacleTrack]]:
     """Return a scripted converging obstacle source labelled 'simulated' for --sim-obstacle runs."""
 
     def _source(tel: TelemetryState) -> list[ObstacleTrack]:
@@ -210,7 +223,7 @@ def _wait_for_landing(
     max_alt_m: float,
     timeout_s: float,
     poll_interval_s: float,
-) -> tuple[float, float | None]:
+) -> tuple[bool, float, float | None]:
     deadline = time.monotonic() + timeout_s
     last_battery: float | None = samples[-1].battery_pct if samples else None
     last_tel: TelemetryState | None = None
@@ -226,7 +239,7 @@ def _wait_for_landing(
                 FlightEvent(
                     timestamp=_utc_now(),
                     stage="LANDED",
-                    detail="Aircraft returned home, landed, and disarmed",
+                    detail="Aircraft landed and disarmed",
                     data={
                         "alt_m": tel.alt_m,
                         "battery_pct": tel.battery_pct,
@@ -235,7 +248,7 @@ def _wait_for_landing(
                     },
                 )
             )
-            return max_alt_m, last_battery
+            return True, max_alt_m, last_battery
         time.sleep(poll_interval_s)
 
     last_state = client.landed_state()
@@ -261,7 +274,7 @@ def _wait_for_landing(
                 data={"last_landed_state": last_state},
             )
         )
-    return max_alt_m, last_battery
+    return False, max_alt_m, last_battery
 
 
 def execute_mission(
@@ -274,11 +287,16 @@ def execute_mission(
     airspace: AirspaceConfig | None = None,
     obstacle_source: Callable[[TelemetryState], list[ObstacleTrack]] | None = None,
     landing_target: LatLon | None = None,
+    landing_pads: Sequence[LandingPad] | None = None,
+    wind_from_deg: float | None = None,
+    ambient_temp_c: float | None = None,
     capture_photos: bool = False,
     min_battery_rth_pct: float = 25.0,
     poll_interval_s: float = 0.5,
     mission_timeout_s: float | None = None,
     rth_timeout_s: float = 120.0,
+    relay_acceptance_radius_m: float = 5.0,
+    relay_timeout_s: float | None = None,
     log_dir: Path = Path("data/flight_logs"),
 ) -> FlightLog:
     """Execute an approved mission over MAVSDK with automatic Return-to-Launch fallback."""
@@ -351,6 +369,41 @@ def execute_mission(
             )
         )
 
+        # Fresh pre-arm safety re-check (catches battery/wind/GPS/link degradation during HITL wait)
+        if airspace is not None:
+            fresh_decision = evaluate_safety(
+                plan,
+                preflight,
+                airspace,
+                landing_target=landing_target,
+            )
+            if not fresh_decision.approved_to_fly:
+                events.append(
+                    FlightEvent(
+                        timestamp=_utc_now(),
+                        stage="ABORTED_SAFETY",
+                        detail="Fresh pre-arm telemetry failed deterministic Safety re-check; aircraft never armed",
+                        data={"blocking_reasons": fresh_decision.blocking_reasons},
+                    )
+                )
+                log = FlightLog(
+                    mission_id=plan.mission_id,
+                    mavsdk_address=client.address,
+                    status="ABORTED_SAFETY",
+                    rth_reason="; ".join(fresh_decision.blocking_reasons),
+                    started_at=started_at,
+                    ended_at=_utc_now(),
+                    home=home,
+                    waypoints_count=len(plan.waypoints),
+                    max_alt_m=round(max_alt_m, 2),
+                    start_battery_pct=start_battery,
+                    end_battery_pct=preflight.battery_pct,
+                    events=events,
+                    telemetry_samples=samples,
+                )
+                _write_log(log, log_dir)
+                return log
+
         # 1. Arm
         client.arm()
         events.append(
@@ -405,7 +458,10 @@ def execute_mission(
             )
         )
         daa_airspace = _to_daa_airspace(home, airspace, min_battery_rth_pct)
-        daa_held = False
+        daa_active = False
+        last_daa_status = "CLEAR"
+        last_daa_action = "NONE"
+        resolved_pads = tuple(landing_pads) if landing_pads else ()
         last_wp = -1
         prev_tel: TelemetryState | None = None
         prev_ts: float | None = None
@@ -446,95 +502,246 @@ def execute_mission(
                 vz_mps=vz_mps,
                 battery_pct=tel.battery_pct,
             )
-            env = evaluate_envelope(daa_airspace, pose, tracks)
+            env = evaluate_envelope(
+                daa_airspace,
+                pose,
+                tracks,
+                landing_pads=resolved_pads,
+                wind_mps=tel.wind_mps,
+                wind_from_deg=wind_from_deg,
+                ambient_temp_c=ambient_temp_c,
+            )
             if env.status == "AVOIDING":
                 labels = [t.label for t in env.tracks]
-                events.append(
-                    FlightEvent(
-                        timestamp=_utc_now(),
-                        stage="DAA_AVOIDING",
-                        detail=f"DAA avoiding {labels}: {env.avoidance.reason}",
-                        data={
-                            "action": env.avoidance.action,
-                            "geofence_safe": env.avoidance.geofence_safe,
-                            "battery_safe": env.avoidance.battery_safe,
-                            "obstacles": labels,
-                        },
-                    )
-                )
-                if env.avoidance.geofence_safe and env.avoidance.battery_safe:
-                    if not daa_held:
-                        hold_fn = getattr(client, "hold", None)
-                        if hold_fn is None:
-                            events.append(
-                                FlightEvent(
-                                    timestamp=_utc_now(),
-                                    stage="DAA_HOLD_FAILED",
-                                    detail=f"Flight client does not implement hold() for {labels}",
-                                    data={"obstacles": labels},
-                                )
-                            )
-                            rth_reason = f"DAA hold unavailable for {labels}: client lacks hold()"
-                            break
-                        try:
-                            hold_fn()
-                        except Exception as hold_exc:
-                            events.append(
-                                FlightEvent(
-                                    timestamp=_utc_now(),
-                                    stage="DAA_HOLD_FAILED",
-                                    detail=f"hold() failed for {labels}: {hold_exc}",
-                                    data={"obstacles": labels, "error": str(hold_exc)},
-                                )
-                            )
-                            rth_reason = f"DAA hold failed for {labels}: {hold_exc}"
-                            break
-                        daa_held = True
-                        events.append(
-                            FlightEvent(
-                                timestamp=_utc_now(),
-                                stage="DAA_HOLD",
-                                detail=f"Commanded hold for obstacle(s) {labels}",
-                                data={"action": env.avoidance.action, "obstacles": labels},
-                            )
+                action = env.avoidance.action
+                if last_daa_status != "AVOIDING" or last_daa_action != action:
+                    events.append(
+                        FlightEvent(
+                            timestamp=_utc_now(),
+                            stage="DAA_AVOIDING",
+                            detail=f"DAA avoiding {labels}: {env.avoidance.reason}",
+                            data={
+                                "action": action,
+                                "deconfliction_mode": env.avoidance.deconfliction_mode,
+                                "geofence_safe": env.avoidance.geofence_safe,
+                                "battery_safe": env.avoidance.battery_safe,
+                                "obstacles": labels,
+                            },
                         )
+                    )
+                if env.avoidance.geofence_safe and env.avoidance.battery_safe:
+                    has_target = (
+                        env.avoidance.target_lat is not None
+                        and env.avoidance.target_lon is not None
+                        and env.avoidance.target_alt_m is not None
+                    )
+                    if action in _GOTO_DAA_ACTIONS and has_target:
+                        if not daa_active or last_daa_action != action:
+                            goto_fn = getattr(client, "goto_location", None)
+                            if goto_fn is None:
+                                events.append(
+                                    FlightEvent(
+                                        timestamp=_utc_now(),
+                                        stage="DAA_MANEUVER_FAILED",
+                                        detail=f"Flight client does not implement goto_location() for {action}",
+                                        data={"action": action, "obstacles": labels},
+                                    )
+                                )
+                                rth_reason = (
+                                    f"DAA maneuver {action} unavailable for {labels}: "
+                                    "client lacks goto_location()"
+                                )
+                                break
+                            assert env.avoidance.target_lat is not None
+                            assert env.avoidance.target_lon is not None
+                            assert env.avoidance.target_alt_m is not None
+                            try:
+                                goto_fn(
+                                    env.avoidance.target_lat,
+                                    env.avoidance.target_lon,
+                                    env.avoidance.target_alt_m,
+                                )
+                            except Exception as goto_exc:
+                                events.append(
+                                    FlightEvent(
+                                        timestamp=_utc_now(),
+                                        stage="DAA_MANEUVER_FAILED",
+                                        detail=f"goto_location() failed for {action}: {goto_exc}",
+                                        data={
+                                            "action": action,
+                                            "obstacles": labels,
+                                            "error": str(goto_exc),
+                                        },
+                                    )
+                                )
+                                rth_reason = (
+                                    f"DAA maneuver {action} failed for {labels}: {goto_exc}"
+                                )
+                                break
+                            daa_active = True
+                            last_daa_status = env.status
+                            last_daa_action = action
+                            events.append(
+                                FlightEvent(
+                                    timestamp=_utc_now(),
+                                    stage="DAA_MANEUVER",
+                                    detail=f"Commanded {action} to ({env.avoidance.target_lat:.6f}, {env.avoidance.target_lon:.6f}, {env.avoidance.target_alt_m:.1f}m)",
+                                    data={
+                                        "action": action,
+                                        "deconfliction_mode": env.avoidance.deconfliction_mode,
+                                        "target_lat": env.avoidance.target_lat,
+                                        "target_lon": env.avoidance.target_lon,
+                                        "target_alt_m": env.avoidance.target_alt_m,
+                                        "obstacles": labels,
+                                    },
+                                )
+                            )
+                    else:
+                        if not daa_active or last_daa_action != action:
+                            hold_fn = getattr(client, "hold", None)
+                            if hold_fn is None:
+                                events.append(
+                                    FlightEvent(
+                                        timestamp=_utc_now(),
+                                        stage="DAA_HOLD_FAILED",
+                                        detail=f"Flight client does not implement hold() for {labels}",
+                                        data={"obstacles": labels},
+                                    )
+                                )
+                                rth_reason = (
+                                    f"DAA hold unavailable for {labels}: client lacks hold()"
+                                )
+                                break
+                            try:
+                                hold_fn()
+                            except Exception as hold_exc:
+                                events.append(
+                                    FlightEvent(
+                                        timestamp=_utc_now(),
+                                        stage="DAA_HOLD_FAILED",
+                                        detail=f"hold() failed for {labels}: {hold_exc}",
+                                        data={"obstacles": labels, "error": str(hold_exc)},
+                                    )
+                                )
+                                rth_reason = f"DAA hold failed for {labels}: {hold_exc}"
+                                break
+                            daa_active = True
+                            last_daa_status = env.status
+                            last_daa_action = action
+                            events.append(
+                                FlightEvent(
+                                    timestamp=_utc_now(),
+                                    stage="DAA_HOLD",
+                                    detail=f"Commanded hold for obstacle(s) {labels}",
+                                    data={"action": action, "obstacles": labels},
+                                )
+                            )
                 else:
                     rth_reason = f"DAA unsafe avoidance for {labels}: {env.avoidance.reason}"
                     break
-            elif daa_held and env.status == "CLEAR":
-                start_fn = getattr(client, "start_mission", None)
-                if start_fn is None:
+            else:
+                if daa_active:
+                    # Verify geofence-safe rejoin leg before resuming autonomous mission
+                    next_wp_idx = (
+                        (completed_waypoint_idx + 1) if completed_waypoint_idx is not None else 0
+                    )
+                    if plan.waypoints:
+                        if next_wp_idx < len(plan.waypoints):
+                            rejoin_wp = plan.waypoints[next_wp_idx]
+                            rejoin_target = DaaGeoPoint(lat=rejoin_wp.lat, lon=rejoin_wp.lon)
+                            rejoin_alt = rejoin_wp.alt_m
+                        else:
+                            end_pt = landing_target or home
+                            rejoin_target = DaaGeoPoint(lat=end_pt.lat, lon=end_pt.lon)
+                            rejoin_alt = max(0.0, tel.alt_m)
+                        rejoin_ok = compute_rejoin_leg(
+                            daa_airspace,
+                            DaaGeoPoint(lat=tel.position.lat, lon=tel.position.lon),
+                            max(0.0, tel.alt_m),
+                            rejoin_target,
+                            rejoin_alt,
+                        )
+                        if not rejoin_ok:
+                            events.append(
+                                FlightEvent(
+                                    timestamp=_utc_now(),
+                                    stage="DAA_REJOIN_UNSAFE",
+                                    detail=(
+                                        f"Rejoin leg to waypoint {next_wp_idx} violates geofence/NFZ; "
+                                        "aborting to Auto-RTH"
+                                    ),
+                                    data={
+                                        "next_waypoint_idx": next_wp_idx,
+                                        "lat": tel.position.lat,
+                                        "lon": tel.position.lon,
+                                        "alt_m": tel.alt_m,
+                                    },
+                                )
+                            )
+                            rth_reason = (
+                                f"DAA rejoin leg to waypoint {next_wp_idx} is not geofence-safe"
+                            )
+                            break
+
+                    start_fn = getattr(client, "start_mission", None)
+                    if start_fn is None:
+                        events.append(
+                            FlightEvent(
+                                timestamp=_utc_now(),
+                                stage="DAA_RESUME_FAILED",
+                                detail="Flight client does not implement start_mission() to resume after DAA",
+                            )
+                        )
+                        rth_reason = "DAA resume unavailable: client lacks start_mission()"
+                        break
+                    try:
+                        start_fn()
+                    except Exception as resume_exc:
+                        events.append(
+                            FlightEvent(
+                                timestamp=_utc_now(),
+                                stage="DAA_RESUME_FAILED",
+                                detail=f"start_mission() failed on DAA resume: {resume_exc}",
+                                data={"error": str(resume_exc)},
+                            )
+                        )
+                        rth_reason = f"DAA resume failed: {resume_exc}"
+                        break
+                    daa_active = False
+                    last_daa_action = "NONE"
+                    last_daa_status = env.status
                     events.append(
                         FlightEvent(
                             timestamp=_utc_now(),
-                            stage="DAA_RESUME_FAILED",
-                            detail="Flight client does not implement start_mission() to resume after DAA hold",
+                            stage="DAA_RESUMED",
+                            detail=f"Envelope {env.status}; resumed autonomous mission after DAA avoidance",
+                            data={
+                                "daa_status": env.status,
+                                "lat": tel.position.lat,
+                                "lon": tel.position.lon,
+                                "alt_m": tel.alt_m,
+                            },
                         )
                     )
-                    rth_reason = "DAA resume unavailable: client lacks start_mission()"
-                    break
-                try:
-                    start_fn()
-                except Exception as resume_exc:
-                    events.append(
-                        FlightEvent(
-                            timestamp=_utc_now(),
-                            stage="DAA_RESUME_FAILED",
-                            detail=f"start_mission() failed on DAA resume: {resume_exc}",
-                            data={"error": str(resume_exc)},
+                elif env.status != last_daa_status:
+                    last_daa_status = env.status
+                    if env.status == "TRACKING":
+                        events.append(
+                            FlightEvent(
+                                timestamp=_utc_now(),
+                                stage="DAA_TRACKING",
+                                detail=f"Tracking {len(env.tracks)} obstacle(s) near safety envelope",
+                                data={"obstacles": [t.label for t in env.tracks]},
+                            )
                         )
-                    )
-                    rth_reason = f"DAA resume failed: {resume_exc}"
-                    break
-                daa_held = False
-                events.append(
-                    FlightEvent(
-                        timestamp=_utc_now(),
-                        stage="DAA_RESUMED",
-                        detail="Envelope clear; resumed autonomous mission after DAA hold",
-                        data={"lat": tel.position.lat, "lon": tel.position.lon, "alt_m": tel.alt_m},
-                    )
-                )
+                    elif env.status == "CLEAR":
+                        events.append(
+                            FlightEvent(
+                                timestamp=_utc_now(),
+                                stage="DAA_CLEAR",
+                                detail="Safety envelope returned to CLEAR",
+                            )
+                        )
 
             current, total = client.mission_progress()
             if current > 0 and plan.waypoints:
@@ -594,14 +801,26 @@ def execute_mission(
                 )
             )
             client.return_to_launch()
-            max_alt_m, end_battery = _wait_for_landing(
+            landed, max_alt_m, end_battery = _wait_for_landing(
                 client, events, samples, max_alt_m, rth_timeout_s, poll_interval_s
+            )
+            final_status: Literal[
+                "COMPLETED",
+                "AUTO_RTH_TRIGGERED",
+                "ABORTED_SAFETY",
+                "REJECTED_HITL",
+                "FAILED",
+            ] = "AUTO_RTH_TRIGGERED" if landed else "FAILED"
+            final_reason = (
+                rth_reason
+                if landed
+                else f"{rth_reason}; landing confirmation timed out after {rth_timeout_s:.1f}s"
             )
             log = FlightLog(
                 mission_id=plan.mission_id,
                 mavsdk_address=client.address,
-                status="AUTO_RTH_TRIGGERED",
-                rth_reason=rth_reason,
+                status=final_status,
+                rth_reason=final_reason,
                 started_at=started_at,
                 ended_at=_utc_now(),
                 home=home,
@@ -616,6 +835,7 @@ def execute_mission(
             _write_log(log, log_dir)
             return log
 
+        relay_arrived = True
         if landing_target is not None and haversine_m(home, landing_target) > 5.0:
             relay_alt_m = plan.waypoints[-1].alt_m if plan.waypoints else 25.0
             client.goto_location(landing_target.lat, landing_target.lon, relay_alt_m)
@@ -633,6 +853,59 @@ def execute_mission(
                     },
                 )
             )
+            effective_relay_timeout_s = (
+                float(relay_timeout_s) if relay_timeout_s is not None else float(rth_timeout_s)
+            )
+            relay_deadline = time.monotonic() + effective_relay_timeout_s
+            relay_arrived = False
+            while time.monotonic() < relay_deadline:
+                tel = client.read_telemetry()
+                samples.append(tel)
+                max_alt_m = max(max_alt_m, tel.alt_m)
+                end_battery = tel.battery_pct
+                dist_m = haversine_m(tel.position, landing_target)
+                if dist_m <= relay_acceptance_radius_m or (
+                    client.landed_state() == "ON_GROUND" and not tel.armed
+                ):
+                    relay_arrived = True
+                    events.append(
+                        FlightEvent(
+                            timestamp=_utc_now(),
+                            stage="RELAY_ARRIVED",
+                            detail=f"Arrived at relay landing target (distance {dist_m:.2f}m)",
+                            data={
+                                "distance_m": round(dist_m, 2),
+                                "lat": tel.position.lat,
+                                "lon": tel.position.lon,
+                                "alt_m": tel.alt_m,
+                            },
+                        )
+                    )
+                    break
+                time.sleep(poll_interval_s)
+
+            if not relay_arrived:
+                events.append(
+                    FlightEvent(
+                        timestamp=_utc_now(),
+                        stage="RELAY_ARRIVAL_TIMEOUT",
+                        detail=(
+                            f"Did not reach relay landing target within "
+                            f"{effective_relay_timeout_s:.1f}s; commanding land()"
+                        ),
+                        data={"landing_target": landing_target.model_dump()},
+                    )
+                )
+
+            client.land()
+            events.append(
+                FlightEvent(
+                    timestamp=_utc_now(),
+                    stage="LAND_COMMANDED",
+                    detail="Commanded vertical land() at dock-to-dock relay target",
+                    data={"landing_target": landing_target.model_dump()},
+                )
+            )
         else:
             client.return_to_launch()
             events.append(
@@ -642,13 +915,28 @@ def execute_mission(
                     detail="Return-to-Launch commanded after mission completion",
                 )
             )
-        max_alt_m, end_battery = _wait_for_landing(
+
+        landed, max_alt_m, end_battery = _wait_for_landing(
             client, events, samples, max_alt_m, rth_timeout_s, poll_interval_s
         )
+        completion_status: Literal[
+            "COMPLETED",
+            "AUTO_RTH_TRIGGERED",
+            "ABORTED_SAFETY",
+            "REJECTED_HITL",
+            "FAILED",
+        ] = "COMPLETED" if (landed and relay_arrived) else "FAILED"
+        completion_reason: str | None = None
+        if not relay_arrived:
+            completion_reason = "Dock-to-dock relay arrival timed out"
+        elif not landed:
+            completion_reason = f"Landing confirmation timed out after {rth_timeout_s:.1f}s"
+
         log = FlightLog(
             mission_id=plan.mission_id,
             mavsdk_address=client.address,
-            status="COMPLETED",
+            status=completion_status,
+            rth_reason=completion_reason,
             started_at=started_at,
             ended_at=_utc_now(),
             home=home,

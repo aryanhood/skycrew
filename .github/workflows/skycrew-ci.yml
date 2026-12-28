@@ -15,28 +15,40 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "requirements-skycrew.txt"
-      - name: Install SkyCrew dependencies
+          cache-dependency-path: "pyproject.toml"
+      - name: Install SkyCrew package and dev dependencies from pyproject.toml
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-skycrew.txt
-          pip install "pytest>=8.0" "ruff>=0.8"
-      - name: Verify package installation and CLI entry point
-        run: |
-          pip install --no-deps .
+          pip install ".[dev]"
           skycrew --help
-      - name: Lint with Ruff
-        run: ruff check src/skycrew tests/skycrew eval scripts
+      - name: Lint and format check with Ruff
+        run: |
+          ruff check src tests
+          ruff format --check src tests
       - name: Run SkyCrew pytest suite
         env:
           PYTHONPATH: "src:."
         run: pytest tests/skycrew -v
 
+  terraform-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive infra/aws
+      - name: Validate AWS Terraform configuration
+        run: |
+          terraform -chdir=infra/aws init -backend=false
+          terraform -chdir=infra/aws validate
+
   docker-build-check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build SkyCrew headless Docker image and verify .dockerignore
+      - name: Build SkyCrew headless Docker image and verify CLI & .dockerignore
         run: |
           docker build -t skycrew:ci .
-          docker run --rm --entrypoint sh skycrew:ci -c "test ! -e /app/.env && test ! -d /app/data && test ! -d /app/.venv && test ! -d /app/infra && test ! -d /app/frontend && test -d /app/knowledge/sops"
+          docker run --rm --entrypoint sh skycrew:ci -c "skycrew --help >/dev/null && test ! -e /app/.env && test ! -d /app/data && test ! -d /app/.venv && test ! -d /app/infra && test ! -d /app/frontend && test -d /app/knowledge/sops"

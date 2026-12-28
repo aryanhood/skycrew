@@ -84,13 +84,14 @@ class VisionConfig:
     backend: Literal["gemini", "aerial_vlm"] = "gemini"
     aerial_vlm_url: str | None = None
     aerial_vlm_api_key: str | None = None
+    aerial_vlm_timeout_s: float = 60.0
 
 
 @dataclass(frozen=True, slots=True)
 class SopStoreConfig:
-    """SOP knowledge & mission memory backend selection: pinecone (default) or local SQLite FTS5."""
+    """SOP knowledge & mission memory backend selection: local SQLite FTS5 (default) or pinecone."""
 
-    backend: Literal["pinecone", "local"] = "pinecone"
+    backend: Literal["pinecone", "local"] = "local"
     sops_dir: str | None = None
     local_db_path: str | None = None
 
@@ -107,7 +108,7 @@ class SkyCrewConfig:
     langsmith_project: str
     mavsdk_address: str
     langsmith_endpoint: str = DEFAULT_LANGSMITH_ENDPOINT
-    sop_store_backend: Literal["pinecone", "local"] = "pinecone"
+    sop_store_backend: Literal["pinecone", "local"] = "local"
     max_altitude_m: float = 120.0
     min_battery_pct: float = 30.0
     high_risk_altitude_m: float = 80.0
@@ -210,7 +211,9 @@ def load_llm_config(
     errors: list[str] = []
     gemini_api_key = _get_str(source, "GEMINI_API_KEY")
     if not gemini_api_key:
-        errors.append("- GEMINI_API_KEY: required for Planner LLM and Perception VLM (no mock fallback)")
+        errors.append(
+            "- GEMINI_API_KEY: required for Planner LLM and Perception VLM (no mock fallback)"
+        )
     _raise_if_errors(errors)
     return LlmConfig(
         gemini_api_key=gemini_api_key,
@@ -228,7 +231,9 @@ def load_rag_config(
     errors: list[str] = []
     pinecone_api_key = _get_str(source, "PINECONE_API_KEY")
     if not pinecone_api_key:
-        errors.append("- PINECONE_API_KEY: required for Pinecone SOP RAG and persistent memory (no local fallback)")
+        errors.append(
+            "- PINECONE_API_KEY: required for Pinecone SOP RAG and persistent memory (no local fallback)"
+        )
     pinecone_index = _get_str(source, "PINECONE_INDEX", "skycrew-sops")
     if not pinecone_index:
         errors.append("- PINECONE_INDEX: required Pinecone index name")
@@ -249,6 +254,24 @@ def _resolve_langsmith_endpoint(source: Mapping[str, str], errors: list[str]) ->
     return raw
 
 
+def _is_truthy(raw: str | None) -> bool:
+    return raw is not None and raw.strip().lower() in {"1", "true", "yes"}
+
+
+def is_langsmith_enabled(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_dotenv_file: bool = True,
+) -> bool:
+    """Return True when LangSmith tracing is explicitly enabled or an API key is configured."""
+    source = _resolve_env(env, load_dotenv_file=load_dotenv_file)
+    return (
+        _is_truthy(source.get("LANGSMITH_TRACING"))
+        or _is_truthy(source.get("LANGCHAIN_TRACING_V2"))
+        or bool(_get_str(source, "LANGSMITH_API_KEY"))
+    )
+
+
 def load_tracing_config(
     env: Mapping[str, str] | None = None,
     *,
@@ -259,7 +282,7 @@ def load_tracing_config(
     errors: list[str] = []
     langsmith_api_key = _get_str(source, "LANGSMITH_API_KEY")
     if not langsmith_api_key:
-        errors.append("- LANGSMITH_API_KEY: required for LangSmith agent tracing (no silent disable)")
+        errors.append("- LANGSMITH_API_KEY: required when LangSmith tracing is enabled")
     langsmith_endpoint = _resolve_langsmith_endpoint(source, errors)
     _raise_if_errors(errors)
     return TracingConfig(
@@ -267,6 +290,23 @@ def load_tracing_config(
         langsmith_project=_get_str(source, "LANGSMITH_PROJECT", "skycrew"),
         langsmith_endpoint=langsmith_endpoint,
     )
+
+
+def load_optional_tracing_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_dotenv_file: bool = True,
+) -> TracingConfig | None:
+    """Return validated TracingConfig when tracing is opted in, else None.
+
+    Tracing is enabled only when `LANGSMITH_TRACING=true`, `LANGCHAIN_TRACING_V2=true`,
+    or `LANGSMITH_API_KEY` is explicitly set. If tracing is opted in via flag without
+    a key, fails fast via `load_tracing_config()`.
+    """
+    source = _resolve_env(env, load_dotenv_file=load_dotenv_file)
+    if not is_langsmith_enabled(source, load_dotenv_file=False):
+        return None
+    return load_tracing_config(source, load_dotenv_file=False)
 
 
 def verify_langsmith_connection(cfg: TracingConfig, *, client: Any | None = None) -> None:
@@ -299,7 +339,9 @@ def load_executor_config(
     errors: list[str] = []
     mavsdk_address = _get_str(source, "MAVSDK_ADDRESS")
     if not mavsdk_address:
-        errors.append("- MAVSDK_ADDRESS: required for PX4 SITL connection, e.g. udp://:14540 (no simulated twin fallback)")
+        errors.append(
+            "- MAVSDK_ADDRESS: required for PX4 SITL connection, e.g. udp://:14540 (no simulated twin fallback)"
+        )
     _raise_if_errors(errors)
     safety = load_safety_limits(source, load_dotenv_file=False)
     return ExecutorConfig(mavsdk_address=mavsdk_address, safety=safety)
@@ -315,7 +357,9 @@ def load_api_config(
     errors: list[str] = []
     api_key = _get_str(source, "SKYCREW_API_KEY")
     if not api_key:
-        errors.append("- SKYCREW_API_KEY: required for FastAPI X-API-Key authentication (no unauthenticated fallback)")
+        errors.append(
+            "- SKYCREW_API_KEY: required for FastAPI X-API-Key authentication (no unauthenticated fallback)"
+        )
     host = _get_str(source, "SKYCREW_HOST", "0.0.0.0")
     raw_port = _get_str(source, "PORT", "8000")
     try:
@@ -345,10 +389,15 @@ def load_vision_config(
         _raise_if_errors(errors)
     aerial_vlm_url = _get_str(source, "AERIAL_VLM_URL") or None
     aerial_vlm_api_key = _get_str(source, "AERIAL_VLM_API_KEY") or None
+    aerial_vlm_timeout_s = _parse_float(
+        source.get("AERIAL_VLM_TIMEOUT_S"), "AERIAL_VLM_TIMEOUT_S", 60.0, errors
+    )
+    if aerial_vlm_timeout_s <= 0:
+        errors.append("- AERIAL_VLM_TIMEOUT_S: must be > 0")
     if backend == "aerial_vlm":
         if not aerial_vlm_url:
             errors.append(
-                "- AERIAL_VLM_URL: required when VISION_BACKEND=aerial_vlm (e.g. http://127.0.0.1:8080)"
+                "- AERIAL_VLM_URL: required when VISION_BACKEND=aerial_vlm (e.g. http://127.0.0.1:8001)"
             )
         elif not aerial_vlm_url.startswith(("http://", "https://")):
             errors.append(
@@ -359,6 +408,7 @@ def load_vision_config(
         backend=backend,  # type: ignore[arg-type]
         aerial_vlm_url=aerial_vlm_url.rstrip("/") if aerial_vlm_url else None,
         aerial_vlm_api_key=aerial_vlm_api_key,
+        aerial_vlm_timeout_s=aerial_vlm_timeout_s,
     )
 
 
@@ -367,10 +417,10 @@ def load_sop_store_config(
     *,
     load_dotenv_file: bool = True,
 ) -> SopStoreConfig:
-    """Validate SOP_STORE_BACKEND (pinecone|local) and optional local paths."""
+    """Validate SOP_STORE_BACKEND (local|pinecone) and optional local paths."""
     source = _resolve_env(env, load_dotenv_file=load_dotenv_file)
     errors: list[str] = []
-    backend = _get_str(source, "SOP_STORE_BACKEND", "pinecone").lower()
+    backend = _get_str(source, "SOP_STORE_BACKEND", "local").lower()
     if backend not in ("pinecone", "local"):
         errors.append(
             f"- SOP_STORE_BACKEND: invalid value '{backend}'. Expected 'pinecone' or 'local'."
@@ -391,9 +441,12 @@ def load_config(
 ) -> SkyCrewConfig:
     """Load and validate configuration for the requested subset of services.
 
-    When `required` is None, validates all services (`llm`, `pinecone`, `langsmith`, `mavsdk`),
-    omitting `pinecone` credentials if `SOP_STORE_BACKEND=local` is explicitly selected.
-    Services not in `required` are not checked for presence.
+    When `required` is None, validates offline-first runtime defaults:
+    - `llm` (`GEMINI_API_KEY`) and `mavsdk` (`MAVSDK_ADDRESS`) are required.
+    - `pinecone` is required only when `SOP_STORE_BACKEND=pinecone` (default is `local`).
+    - `langsmith` is opt-in and validated only when `LANGSMITH_TRACING=true`,
+      `LANGCHAIN_TRACING_V2=true`, or `LANGSMITH_API_KEY` is explicitly set.
+    Passing `required=(...)` explicitly validates every listed service strictly.
     """
     selected = tuple(ALL_SERVICES if required is None else required)
     unknown = [svc for svc in selected if svc not in ALL_SERVICES]
@@ -405,7 +458,7 @@ def load_config(
 
     gemini_api_key = _get_str(source, "GEMINI_API_KEY")
     gemini_model = _get_str(source, "GEMINI_MODEL", "gemini-2.5-flash")
-    sop_store_backend = _get_str(source, "SOP_STORE_BACKEND", "pinecone").lower()
+    sop_store_backend = _get_str(source, "SOP_STORE_BACKEND", "local").lower()
     if sop_store_backend not in ("pinecone", "local"):
         errors.append(
             f"- SOP_STORE_BACKEND: invalid value '{sop_store_backend}'. Expected 'pinecone' or 'local'."
@@ -414,23 +467,31 @@ def load_config(
     pinecone_index = _get_str(source, "PINECONE_INDEX", "skycrew-sops")
     langsmith_api_key = _get_str(source, "LANGSMITH_API_KEY")
     langsmith_project = _get_str(source, "LANGSMITH_PROJECT", "skycrew")
+    tracing_enabled = is_langsmith_enabled(source, load_dotenv_file=False)
     langsmith_endpoint = _resolve_langsmith_endpoint(source, errors)
     mavsdk_address = _get_str(source, "MAVSDK_ADDRESS")
 
     if "llm" in selected and not gemini_api_key:
-        errors.append("- GEMINI_API_KEY: required for Planner LLM and Perception VLM (no mock fallback)")
+        errors.append(
+            "- GEMINI_API_KEY: required for Planner LLM and Perception VLM (no mock fallback)"
+        )
     require_pinecone = "pinecone" in selected and not (
         required is None and sop_store_backend == "local"
     )
     if require_pinecone:
         if not pinecone_api_key:
-            errors.append("- PINECONE_API_KEY: required for Pinecone SOP RAG and persistent memory (no local fallback)")
+            errors.append(
+                "- PINECONE_API_KEY: required for Pinecone SOP RAG and persistent memory (no local fallback)"
+            )
         if not pinecone_index:
             errors.append("- PINECONE_INDEX: required Pinecone index name")
-    if "langsmith" in selected and not langsmith_api_key:
-        errors.append("- LANGSMITH_API_KEY: required for LangSmith agent tracing (no silent disable)")
+    require_langsmith = "langsmith" in selected and (required is not None or tracing_enabled)
+    if require_langsmith and not langsmith_api_key:
+        errors.append("- LANGSMITH_API_KEY: required when LangSmith tracing is enabled")
     if "mavsdk" in selected and not mavsdk_address:
-        errors.append("- MAVSDK_ADDRESS: required for PX4 SITL connection, e.g. udp://:14540 (no simulated twin fallback)")
+        errors.append(
+            "- MAVSDK_ADDRESS: required for PX4 SITL connection, e.g. udp://:14540 (no simulated twin fallback)"
+        )
 
     safety: SafetyLimits | None = None
     try:
