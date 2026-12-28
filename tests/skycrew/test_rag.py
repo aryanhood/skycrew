@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +17,13 @@ from skycrew.rag.pinecone_store import (
     PineconeStore,
     parse_sop_file,
 )
-from skycrew.rag.qa import RagAnswer, SopRagAssistant, extract_citations, is_abstention
+from skycrew.rag.qa import (
+    GeminiGenerator,
+    RagAnswer,
+    SopRagAssistant,
+    extract_citations,
+    is_abstention,
+)
 
 
 class _FakeEmbedder:
@@ -33,12 +41,11 @@ class _FakeIndex:
     def upsert(self, *, vectors: list[dict], namespace: str = "") -> None:
         self.records.setdefault(namespace, []).extend(vectors)
 
-    def query(self, *, top_k: int, vector: list[float], namespace: str = "", include_metadata: bool = True):
+    def query(
+        self, *, top_k: int, vector: list[float], namespace: str = "", include_metadata: bool = True
+    ):
         items = self.records.get(namespace, [])[:top_k]
-        matches = [
-            SimpleNamespace(id=r["id"], score=0.91, metadata=r["metadata"])
-            for r in items
-        ]
+        matches = [SimpleNamespace(id=r["id"], score=0.91, metadata=r["metadata"]) for r in items]
         return SimpleNamespace(matches=matches)
 
     def describe_index_stats(self):
@@ -50,13 +57,15 @@ class _FakeIndex:
 
 
 class _FakeGenerator:
-    def __init__(self, reply: str) -> None:
+    def __init__(self, reply: str, in_tok: int = 50, out_tok: int = 15) -> None:
         self.reply = reply
+        self.in_tok = in_tok
+        self.out_tok = out_tok
         self.last_prompt = ""
 
-    def generate(self, prompt: str) -> str:
+    def generate(self, prompt: str) -> tuple[str, int | None, int | None]:
         self.last_prompt = prompt
-        return self.reply
+        return self.reply, self.in_tok, self.out_tok
 
 
 def test_all_65_synthetic_sops_parse_with_unique_ids() -> None:
@@ -228,10 +237,47 @@ def test_rag_assistant_passes_retrieved_context_to_generator(tmp_path: Path) -> 
     )
     store.ingest_sops(sop_dir, pause_s=0.0)
 
-    gen = _FakeGenerator("Max wind is 12 m/s [SOP-014].")
+    gen = _FakeGenerator("Max wind is 12 m/s [SOP-014].", in_tok=64, out_tok=18)
     assistant = SopRagAssistant(store=store, generator=gen, verify_tracing=False)
     ans = assistant.ask("What is max wind?")
     assert "SOP-014" in gen.last_prompt
     assert ans.citations == ["SOP-014"]
     assert ans.abstained is False
     assert ans.latency_ms >= 0.0
+    assert ans.input_tokens == 64
+    assert ans.output_tokens == 18
+
+
+def test_rag_assistant_thread_safe_token_counts_and_capped_backoff(tmp_path: Path) -> None:
+    """Concurrent ask() calls receive their own exact token counts with zero shared mutable state."""
+    fake_index = _FakeIndex()
+    store = PineconeStore(index_client=fake_index, embedder=_FakeEmbedder())
+    sop_dir = tmp_path / "sops"
+    sop_dir.mkdir()
+    (sop_dir / "SOP-014.md").write_text(
+        "---\nsource_id: SOP-014\ntitle: Wind\ncategory: weather\nsynthetic: true\n---\nMax wind 12 m/s.\n",
+        encoding="utf-8",
+    )
+    store.ingest_sops(sop_dir, pause_s=0.0)
+
+    class _ConcurrentGenerator:
+        def generate(self, prompt: str) -> tuple[str, int | None, int | None]:
+            # Extract unique token marker from the question
+            marker = int(prompt.split("MARKER=")[1].split()[0])
+            time.sleep(0.01)
+            return f"Answer {marker} [SOP-014].", marker * 10, marker
+
+    assistant = SopRagAssistant(store=store, generator=_ConcurrentGenerator(), verify_tracing=False)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {
+            i: pool.submit(assistant.ask, f"What is wind MARKER={i} ?") for i in range(1, 13)
+        }
+        for i, fut in futures.items():
+            ans = fut.result()
+            assert ans.input_tokens == i * 10
+            assert ans.output_tokens == i
+
+    # GeminiGenerator has no mutable last_usage and caps API-facing retry backoff
+    gen = GeminiGenerator(api_key="dummy-key", model="gemini-2.5-flash")
+    assert not hasattr(gen, "last_usage")
+    assert sum(gen.retry_delays_s) <= 10.0

@@ -3,8 +3,7 @@ FROM python:3.12-slim
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/src
+    PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -13,10 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd --system skycrew \
     && useradd --system --gid skycrew --home-dir /app --shell /sbin/nologin skycrew
 
-COPY requirements-skycrew.txt .
-RUN pip install --no-cache-dir -r requirements-skycrew.txt
-
+COPY pyproject.toml README.md ./
 COPY src/skycrew /app/src/skycrew
+RUN pip install --no-cache-dir .
+
 COPY scripts /app/scripts
 COPY knowledge/sops /app/knowledge/sops
 

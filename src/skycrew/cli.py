@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import time
 import uuid
@@ -19,8 +20,8 @@ from skycrew.agents.planner import PlannerAgent
 from skycrew.config import (
     LlmConfig,
     RagConfig,
-    TracingConfig,
     load_config,
+    load_optional_tracing_config,
     verify_langsmith_connection,
 )
 from skycrew.graph import build_mission_graph
@@ -84,12 +85,16 @@ def _fetch_trace_url(ls_client: LangSmithClient, run_id: uuid.UUID, project_name
 
 def _run_mission_cmd(args: argparse.Namespace) -> int:
     cfg = load_config()
-    tracing_cfg = TracingConfig(
-        langsmith_api_key=cfg.langsmith_api_key,
-        langsmith_project=cfg.langsmith_project,
-        langsmith_endpoint=cfg.langsmith_endpoint,
-    )
-    verify_langsmith_connection(tracing_cfg)
+    tracing_cfg = load_optional_tracing_config()
+    ls_client: LangSmithClient | None = None
+    ls_project = cfg.langsmith_project
+    if tracing_cfg is not None:
+        verify_langsmith_connection(tracing_cfg)
+        ls_project = tracing_cfg.langsmith_project
+        ls_client = LangSmithClient(
+            api_key=tracing_cfg.langsmith_api_key,
+            api_url=tracing_cfg.langsmith_endpoint,
+        )
 
     image_path: Path | None = None
     if args.image:
@@ -97,10 +102,6 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
         if not image_path.exists():
             raise FileNotFoundError(f"Inspection image not found: {image_path}")
 
-    ls_client = LangSmithClient(
-        api_key=tracing_cfg.langsmith_api_key,
-        api_url=tracing_cfg.langsmith_endpoint,
-    )
     llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
     rag_cfg = (
         RagConfig(pinecone_api_key=cfg.pinecone_api_key, pinecone_index=cfg.pinecone_index)
@@ -117,9 +118,7 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
     )
 
     mission_id = args.mission_id or f"msn-{uuid.uuid4().hex[:8]}"
-    rth_floor = (
-        args.min_battery_rth if args.min_battery_rth is not None else cfg.min_battery_pct
-    )
+    rth_floor = args.min_battery_rth if args.min_battery_rth is not None else cfg.min_battery_pct
 
     print(f"[SkyCrew] Connecting to PX4 SITL at {cfg.mavsdk_address} ...")
     client = MavsdkClient(cfg.mavsdk_address)
@@ -133,7 +132,9 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
             f"| battery={preflight.battery_pct:.1f}% | gps_fix={preflight.gps_fix}"
         )
 
-        obs_source = make_simulated_obstacle_source(home) if getattr(args, "sim_obstacle", False) else None
+        obs_source = (
+            make_simulated_obstacle_source(home) if getattr(args, "sim_obstacle", False) else None
+        )
         graph = build_mission_graph(
             planner_agent=planner,
             flight_client=client,
@@ -158,12 +159,17 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
         if image_path is not None:
             state_input["image_path"] = str(image_path)
 
-        with tracing_context(
-            client=ls_client,
-            project_name=cfg.langsmith_project,
-            enabled=True,
-            tags=[f"mission:{mission_id}"],
-        ):
+        trace_ctx = (
+            tracing_context(
+                client=ls_client,
+                project_name=ls_project,
+                enabled=True,
+                tags=[f"mission:{mission_id}"],
+            )
+            if ls_client is not None
+            else contextlib.nullcontext()
+        )
+        with trace_ctx:
             result = graph.invoke(state_input, config=graph_cfg)
 
             if "__interrupt__" in result:
@@ -188,9 +194,17 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
                 resume_run_id = uuid.uuid4()
                 graph_cfg["run_id"] = resume_run_id
                 result = graph.invoke(Command(resume=approved), config=graph_cfg)
-                trace_url = _fetch_trace_url(ls_client, resume_run_id, cfg.langsmith_project)
+                trace_url = (
+                    _fetch_trace_url(ls_client, resume_run_id, ls_project)
+                    if ls_client is not None
+                    else "disabled (opt-in)"
+                )
             else:
-                trace_url = _fetch_trace_url(ls_client, run_id, cfg.langsmith_project)
+                trace_url = (
+                    _fetch_trace_url(ls_client, run_id, ls_project)
+                    if ls_client is not None
+                    else "disabled (opt-in)"
+                )
 
         print("\n=== SKYCREW MISSION SUMMARY ===")
         print(f"Mission ID   : {mission_id}")
@@ -207,10 +221,14 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
             )
         if "flight_log" in result:
             fl = result["flight_log"]
-            print(f"Flight Log   : status={fl.status} max_alt={fl.max_alt_m}m events={[e.stage for e in fl.events]}")
+            print(
+                f"Flight Log   : status={fl.status} max_alt={fl.max_alt_m}m events={[e.stage for e in fl.events]}"
+            )
         if "perception" in result:
             pr = result["perception"]
-            print(f"Perception   : valid_json={pr.valid_json} memory_id={pr.memory_id} output={pr.output.model_dump() if pr.output else None}")
+            print(
+                f"Perception   : valid_json={pr.valid_json} memory_id={pr.memory_id} output={pr.output.model_dump() if pr.output else None}"
+            )
         print(f"LangSmith URL: {trace_url}")
         return 0
     finally:
@@ -218,10 +236,14 @@ def _run_mission_cmd(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="skycrew", description="SkyCrew Multi-Agent Drone Copilot CLI")
+    parser = argparse.ArgumentParser(
+        prog="skycrew", description="SkyCrew Multi-Agent Drone Copilot CLI"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    m_cmd = sub.add_parser("mission", help="Plan, safety-check, approve, fly in PX4 SITL, and inspect.")
+    m_cmd = sub.add_parser(
+        "mission", help="Plan, safety-check, approve, fly in PX4 SITL, and inspect."
+    )
     m_cmd.add_argument("instruction", help="Plain-English mission instruction")
     m_cmd.add_argument(
         "--image",
@@ -229,7 +251,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to aerial inspection image (e.g. VisDrone frame)",
     )
-    m_cmd.add_argument("--decision", choices=("approve", "reject"), default=None, help="Non-interactive HITL decision")
+    m_cmd.add_argument(
+        "--decision",
+        choices=("approve", "reject"),
+        default=None,
+        help="Non-interactive HITL decision",
+    )
     m_cmd.add_argument("--mission-id", default=None)
     m_cmd.add_argument("--min-battery-rth", type=float, default=None)
     m_cmd.add_argument(

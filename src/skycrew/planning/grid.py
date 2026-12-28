@@ -359,6 +359,14 @@ def split_mission_by_battery(
         return []
 
     end_dock = landing_target or home
+    for idx, wp in enumerate(waypoints):
+        single_roundtrip_m = haversine_m(home, wp) + haversine_m(wp, end_dock)
+        if single_roundtrip_m > usable_range_m:
+            raise ValueError(
+                f"Waypoint {idx} round-trip distance ({single_roundtrip_m:.1f}m) "
+                f"exceeds usable_range_m ({usable_range_m:.1f}m)."
+            )
+
     legs: list[list[Waypoint]] = []
     current_leg: list[Waypoint] = []
     outbound_dist_m = 0.0

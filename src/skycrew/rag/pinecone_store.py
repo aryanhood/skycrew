@@ -95,7 +95,9 @@ def parse_sop_file(path: Path) -> SopDocument:
 
 def _is_retryable_error(exc: Exception) -> bool:
     msg = str(exc).upper()
-    return any(tok in msg for tok in ("429", "RESOURCE_EXHAUSTED", "RATE", "503", "UNAVAILABLE", "TIMEOUT"))
+    return any(
+        tok in msg for tok in ("429", "RESOURCE_EXHAUSTED", "RATE", "503", "UNAVAILABLE", "TIMEOUT")
+    )
 
 
 class GeminiEmbedder:

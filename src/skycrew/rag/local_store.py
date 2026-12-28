@@ -1,13 +1,13 @@
 """Zero-latency local SQLite FTS5 / BM25 SOP & mission memory store (stdlib-only).
 
-Drop-in local backend alternative to `PineconeStore` for the 65 static SOP Markdown files
-(`knowledge/sops/SOP-*.md`) plus local/in-memory mission memory. Selected via
-`SOP_STORE_BACKEND=local` (default remains `pinecone`).
+Drop-in local backend default (`SOP_STORE_BACKEND=local`) for the 65 static SOP Markdown files
+(`knowledge/sops/SOP-*.md`) plus persistent local SQLite mission memory.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -128,6 +128,12 @@ def _bm25_to_score(raw_bm25: float) -> float:
     return round(mag / (1.0 + mag), 4) if mag > 0.0 else 0.0001
 
 
+def default_local_sop_db_path() -> str:
+    """Resolve persistent local SQLite SOP/memory DB path from env or `data/local_sops.db`."""
+    env_path = os.environ.get("SKYCREW_LOCAL_SOP_DB", "").strip()
+    return env_path if env_path else "data/local_sops.db"
+
+
 class LocalSopStore:
     """Stdlib-only SQLite FTS5 / BM25 store for SkyCrew SOPs and mission memory.
 
@@ -144,7 +150,7 @@ class LocalSopStore:
         auto_ingest: bool = True,
     ) -> None:
         self.sops_dir = Path(sops_dir) if sops_dir is not None else default_sops_dir()
-        self.db_path = str(db_path) if db_path is not None else ":memory:"
+        self.db_path = str(db_path) if db_path is not None else default_local_sop_db_path()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -161,6 +167,9 @@ class LocalSopStore:
 
     def _init_schema(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.executescript(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS sops_fts USING fts5(
@@ -269,7 +278,13 @@ class LocalSopStore:
                 INSERT INTO memory_fts (mission_id, title, category, text, metadata_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (clean_id, f"Mission Memory {clean_id}", "mission_memory", clean_summary, meta_json),
+                (
+                    clean_id,
+                    f"Mission Memory {clean_id}",
+                    "mission_memory",
+                    clean_summary,
+                    meta_json,
+                ),
             )
             self._conn.commit()
         return clean_id

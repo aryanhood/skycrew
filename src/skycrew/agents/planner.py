@@ -81,11 +81,16 @@ class PlannerAgent:
         """Run tool-calling LLM loop to produce a structured MissionPlan + tool trace."""
         captured: dict[str, Any] = {}
         tool_events: list[dict[str, Any]] = []
+        sops_searched = False
+        retrieved_sop_ids: set[str] = set()
 
         @tool
         def search_sops(query: str) -> str:
-            """Search SkyCrew SOP & airspace regulations in Pinecone `sops_airspace`."""
+            """Search SkyCrew SOP & airspace regulations in `sops_airspace`."""
+            nonlocal sops_searched
             hits = self.store.search_sops(query, top_k=4)
+            sops_searched = True
+            retrieved_sop_ids.update(h.source_id for h in hits)
             tool_events.append(
                 {
                     "tool": "search_sops",
@@ -99,7 +104,7 @@ class PlannerAgent:
 
         @tool
         def recall_mission_memory(query: str) -> str:
-            """Recall past verified mission summaries from Pinecone `mission_memory`."""
+            """Recall past verified mission summaries from `mission_memory`."""
             hits = self.store.search_mission_memory(query, top_k=3)
             tool_events.append(
                 {
@@ -119,9 +124,27 @@ class PlannerAgent:
             rationale: str,
         ) -> str:
             """Submit the structured mission waypoint plan anchored to home GPS."""
+            if not sops_searched:
+                raise ValueError("You must call search_sops before calling propose_mission_plan.")
             raw_list = json.loads(waypoints_json)
-            if not isinstance(raw_list, list) or not raw_list:
-                raise ValueError("waypoints_json must be a non-empty JSON array.")
+            if not isinstance(raw_list, list) or not (1 <= len(raw_list) <= 20):
+                count = len(raw_list) if isinstance(raw_list, list) else 0
+                raise ValueError(
+                    f"waypoints_json must be a JSON array with 1 to 20 waypoints (got {count})."
+                )
+            cleaned_citations = list(
+                dict.fromkeys(c.strip() for c in sop_citations if isinstance(c, str) and c.strip())
+            )
+            ungrounded = [c for c in cleaned_citations if c not in retrieved_sop_ids]
+            if ungrounded:
+                raise ValueError(
+                    f"Ungrounded sop_citations {ungrounded}: cite only SOP IDs returned by "
+                    f"search_sops ({sorted(retrieved_sop_ids)})."
+                )
+            if retrieved_sop_ids and not cleaned_citations:
+                raise ValueError(
+                    f"sop_citations must cite at least one retrieved SOP ID ({sorted(retrieved_sop_ids)})."
+                )
             waypoints: list[Waypoint] = []
             for item in raw_list:
                 rel = RelativeWaypoint.model_validate(item)
@@ -140,7 +163,7 @@ class PlannerAgent:
                 mission_id=mission_id,
                 instruction=instruction,
                 waypoints=waypoints,
-                sop_citations=list(dict.fromkeys(sop_citations)),
+                sop_citations=cleaned_citations,
                 rationale=rationale,
             )
             captured["plan"] = plan
@@ -185,7 +208,9 @@ class PlannerAgent:
             t0 = time.perf_counter()
             ai_msg = model.invoke(messages)
             usage = getattr(ai_msg, "usage_metadata", None) or {}
-            if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+            if isinstance(usage, dict) and (
+                usage.get("input_tokens") or usage.get("output_tokens")
+            ):
                 log_llm_usage(
                     component="planner_llm",
                     model=model_name,
@@ -201,7 +226,9 @@ class PlannerAgent:
                 name = call["name"]
                 call_id = call.get("id", name)
                 if name not in tool_map:
-                    messages.append(ToolMessage(content=f"Unknown tool: {name}", tool_call_id=call_id))
+                    messages.append(
+                        ToolMessage(content=f"Unknown tool: {name}", tool_call_id=call_id)
+                    )
                     continue
                 try:
                     out = tool_map[name].invoke(call.get("args", {}))

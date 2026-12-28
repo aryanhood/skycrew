@@ -47,13 +47,13 @@ def test_parse_visdrone_annotation_filters_ignored_regions(tmp_path: Path) -> No
     ann.write_text(
         "\n".join(
             [
-                "10,20,30,40,0,1,0,0",   # ignored score=0
-                "10,20,30,40,1,0,0,0",   # ignored class=0
+                "10,20,30,40,0,1,0,0",  # ignored score=0
+                "10,20,30,40,1,0,0,0",  # ignored class=0
                 "10,20,30,40,1,11,0,0",  # ignored others=11
-                "10,20,30,40,1,1,0,0",   # pedestrian -> people
-                "10,20,30,40,1,2,0,0",   # people -> people
-                "10,20,30,40,1,4,0,0",   # car -> vehicles
-                "10,20,30,40,1,6,0,0",   # truck -> vehicles
+                "10,20,30,40,1,1,0,0",  # pedestrian -> people
+                "10,20,30,40,1,2,0,0",  # people -> people
+                "10,20,30,40,1,4,0,0",  # car -> vehicles
+                "10,20,30,40,1,6,0,0",  # truck -> vehicles
                 "10,20,30,40,1,10,0,0",  # motor -> two_wheelers
             ]
         ),
@@ -153,3 +153,16 @@ def test_vlm_bench_metrics_and_slice_bias_math(tmp_path: Path) -> None:
 def test_get_process_rss_mb_is_positive() -> None:
     rss = get_process_rss_mb()
     assert rss > 5.0
+
+
+def test_get_process_rss_mb_macos_bytes_to_mb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import resource
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("skycrew.agents.perception.sys.platform", "darwin")
+    monkeypatch.setattr(
+        resource,
+        "getrusage",
+        lambda _who: SimpleNamespace(ru_maxrss=100 * 1024 * 1024),
+    )
+    assert get_process_rss_mb() == 100.0

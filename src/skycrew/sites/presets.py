@@ -211,7 +211,9 @@ def build_default_sites() -> list[SitePreset]:
             max_route_m=1500.0,
             max_waypoints=6,
             docks=[
-                DockStation(dock_id="zrh-dock-1", name="Dock Alpha (Main Pad)", location=zurich_home),
+                DockStation(
+                    dock_id="zrh-dock-1", name="Dock Alpha (Main Pad)", location=zurich_home
+                ),
                 DockStation(
                     dock_id="zrh-dock-2",
                     name="Dock Bravo (North Gate)",
@@ -386,7 +388,9 @@ def build_default_sites() -> list[SitePreset]:
             max_route_m=3000.0,
             max_waypoints=60,
             docks=[
-                DockStation(dock_id="mjv-dock-1", name="Dock West (O&M Yard)", location=mojave_home),
+                DockStation(
+                    dock_id="mjv-dock-1", name="Dock West (O&M Yard)", location=mojave_home
+                ),
                 DockStation(
                     dock_id="mjv-dock-2",
                     name="Dock North (Array Sector A)",
@@ -430,11 +434,16 @@ def build_default_sites() -> list[SitePreset]:
             domain="port_security",
             regulator="CAAS_SG",
             airspace_zone="CONTROLLED_PERMIT",
-            regulatory_metadata={"permit_type": "CAAS_ACTIVITY_PERMIT", "authority": "CAAS Singapore"},
+            regulatory_metadata={
+                "permit_type": "CAAS_ACTIVITY_PERMIT",
+                "authority": "CAAS Singapore",
+            },
             max_route_m=2200.0,
             max_waypoints=24,
             docks=[
-                DockStation(dock_id="sgp-dock-1", name="Dock Quay 1 (Security HQ)", location=singapore_home),
+                DockStation(
+                    dock_id="sgp-dock-1", name="Dock Quay 1 (Security HQ)", location=singapore_home
+                ),
                 DockStation(
                     dock_id="sgp-dock-2",
                     name="Dock East (Berth J-14)",
