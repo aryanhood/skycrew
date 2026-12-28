@@ -42,7 +42,7 @@ docker compose up -d --build
 # Optional local AerialVLM triage (:8001): docker compose --profile vlm up -d
 
 # 3. Run a mission
-skycrew mission "Fly a 1-waypoint inspection 30m north at 85m altitude and return home." --sim-obstacle
+docker compose exec skycrew skycrew mission "Fly a 1-waypoint inspection 30m north at 85m altitude and return home." --sim-obstacle
 ```
 
 Swagger UI is available at `http://127.0.0.1:8000/docs`.
