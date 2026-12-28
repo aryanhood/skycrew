@@ -154,9 +154,7 @@ def export_mavlink_waypoints(mission: dict[str, Any], airspace: AirspaceConfig) 
         lat = float(wp["lat"])
         lon = float(wp["lon"])
         alt_m = float(wp.get("alt_m", 30.0))
-        lines.append(
-            f"{seq}\t0\t3\t16\t{hold}\t2\t0\t0.0\t{lat:.7f}\t{lon:.7f}\t{alt_m:.2f}\t1"
-        )
+        lines.append(f"{seq}\t0\t3\t16\t{hold}\t2\t0\t0.0\t{lat:.7f}\t{lon:.7f}\t{alt_m:.2f}\t1")
         seq += 1
 
     # RTL
@@ -166,7 +164,9 @@ def export_mavlink_waypoints(mission: dict[str, Any], airspace: AirspaceConfig) 
     return "\n".join(lines) + "\n"
 
 
-def export_geojson(airspace: AirspaceConfig, mission: dict[str, Any] | None = None) -> dict[str, Any]:
+def export_geojson(
+    airspace: AirspaceConfig, mission: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Export site boundary, No-Fly Zones, home, and optional mission route as RFC 7946 GeoJSON."""
     features: list[dict[str, Any]] = []
 
@@ -260,7 +260,11 @@ def export_ros2_nav_path(mission: dict[str, Any], airspace: AirspaceConfig) -> d
     for wp in waypoints:
         pt = GeoPoint(lat=float(wp["lat"]), lon=float(wp["lon"]))
         east_m, north_m = _latlon_to_enu(pt, airspace.home)
-        yaw_rad = math.atan2(north_m - prev_n, east_m - prev_e) if (east_m != prev_e or north_m != prev_n) else 0.0
+        yaw_rad = (
+            math.atan2(north_m - prev_n, east_m - prev_e)
+            if (east_m != prev_e or north_m != prev_n)
+            else 0.0
+        )
         qz = round(math.sin(yaw_rad * 0.5), 6)
         qw = round(math.cos(yaw_rad * 0.5), 6)
         poses.append(
@@ -308,9 +312,7 @@ def _wpml_mission_config_xml(
 ) -> str:
     ref_point_xml = ""
     if home is not None:
-        ref_point_xml = (
-            f"\n      <wpml:takeOffRefPoint>{home.lat:.7f},{home.lon:.7f},0.00</wpml:takeOffRefPoint>"
-        )
+        ref_point_xml = f"\n      <wpml:takeOffRefPoint>{home.lat:.7f},{home.lon:.7f},0.00</wpml:takeOffRefPoint>"
     return (
         "    <wpml:missionConfig>\n"
         "      <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>\n"
@@ -410,8 +412,8 @@ def export_dji_wpml_kmz(
             path_pts.append(home)
         for idx in range(len(path_pts) - 1):
             total_distance_m += _haversine_m(path_pts[idx], path_pts[idx + 1])
-    est_duration_s = (
-        total_distance_m / effective_cruise + len(plan.waypoints) * (2.0 if take_photo_at_waypoints else 0.5)
+    est_duration_s = total_distance_m / effective_cruise + len(plan.waypoints) * (
+        2.0 if take_photo_at_waypoints else 0.5
     )
 
     mission_cfg_xml = _wpml_mission_config_xml(effective_cruise, home)

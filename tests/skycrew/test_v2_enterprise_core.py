@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from mavsdk.plugins.mission import MissionItem
 from mavsdk.plugins.telemetry import FixType
@@ -87,9 +88,7 @@ def test_export_dji_wpml_kmz_structure_and_xml_validity() -> None:
     speeds = [pm.findtext("wpml:waypointSpeed", namespaces=_KML_NS) for pm in placemarks]
     assert speeds == ["5.00", "5.00", "4.50"]
 
-    pitches = [
-        el.text for el in waylines_root.findall(".//wpml:gimbalPitchRotateAngle", _KML_NS)
-    ]
+    pitches = [el.text for el in waylines_root.findall(".//wpml:gimbalPitchRotateAngle", _KML_NS)]
     assert pitches == ["-90.0", "-90.0", "-90.0"]
 
     funcs = [el.text for el in waylines_root.findall(".//wpml:actionActuatorFunc", _KML_NS)]
@@ -274,6 +273,15 @@ def test_split_mission_by_battery_partitions_large_bhadla_grid() -> None:
         leg_dist = sum(haversine_m(path[i], path[i + 1]) for i in range(len(path) - 1))
         assert leg_dist <= usable_range_m
 
+    # Guard: a single waypoint whose round-trip exceeds usable_range_m must raise ValueError
+    far_wp = Waypoint(
+        lat=offset_point(home, 1500.0, 0.0).lat,
+        lon=home.lon,
+        alt_m=25.0,
+    )
+    with pytest.raises(ValueError, match="exceeds usable_range_m"):
+        split_mission_by_battery([far_wp], home=home, usable_range_m=2200.0)
+
 
 # ── 3. Unified 5-Site Industrial Presets ────────────────────────────────────
 
@@ -299,7 +307,9 @@ def test_unified_five_site_presets_and_bhadla_metadata() -> None:
     assert by_id["rotterdam_refinery"].airspace.home == GeoPoint(lat=51.8830, lon=4.3540)
     assert by_id["rotterdam_refinery"].regulator == "EASA_SORA"
     assert by_id["rotterdam_refinery"].airspace_zone == "U_SPACE_SPECIFIC"
-    assert any(z.name == "East Substation NFZ" for z in by_id["rotterdam_refinery"].airspace.no_fly_zones)
+    assert any(
+        z.name == "East Substation NFZ" for z in by_id["rotterdam_refinery"].airspace.no_fly_zones
+    )
 
     assert by_id["mojave_solar"].airspace.home == GeoPoint(lat=35.0110, lon=-117.8840)
     assert by_id["mojave_solar"].regulator == "FAA_PART_108"
@@ -399,12 +409,19 @@ def test_evaluate_safety_configurable_envelope_and_landing_target() -> None:
 
 
 class _RelayFakeFlightClient:
-    """Test double supporting dock-to-dock goto_location and waypoint progress."""
+    """Test double supporting dock-to-dock goto_location, arrival, land(), and waypoint progress."""
 
-    def __init__(self, *, low_battery_at_poll: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        low_battery_at_poll: int | None = None,
+        arrive_at_relay: bool = True,
+    ) -> None:
         self.address = "udpout://relay-test:14580"
         self.low_battery_at_poll = low_battery_at_poll
+        self.arrive_at_relay = arrive_at_relay
         self.goto_calls: list[tuple[float, float, float]] = []
+        self.land_calls = 0
         self.rth_called = False
         self.capture_photos_arg: bool | None = None
         self._poll = 0
@@ -412,6 +429,7 @@ class _RelayFakeFlightClient:
         self._landed = "ON_GROUND"
         self._mission_started = False
         self._wp_total = 0
+        self._pos = GeoPoint(lat=27.5395, lon=71.9145)
 
     def connect(self, timeout_s: float = 30.0) -> None:
         return None
@@ -423,7 +441,7 @@ class _RelayFakeFlightClient:
         self._poll += 1
         battery = 90.0
         alt_m = 25.0 if self._armed else 0.0
-        if (self.goto_calls or self.rth_called) and self._poll >= 6:
+        if (self.land_calls > 0 or self.rth_called) and self._poll >= 6:
             self._landed = "ON_GROUND"
             self._armed = False
             alt_m = 0.0
@@ -434,7 +452,7 @@ class _RelayFakeFlightClient:
         ):
             battery = 20.0
         return TelemetryState(
-            position=GeoPoint(lat=27.5395, lon=71.9145),
+            position=self._pos,
             alt_m=alt_m,
             battery_pct=battery,
             wind_mps=3.5,
@@ -472,6 +490,13 @@ class _RelayFakeFlightClient:
 
     def goto_location(self, lat: float, lon: float, alt_m: float) -> None:
         self.goto_calls.append((lat, lon, alt_m))
+        if self.arrive_at_relay:
+            self._pos = GeoPoint(lat=lat, lon=lon)
+
+    def land(self) -> None:
+        self.land_calls += 1
+        self._landed = "ON_GROUND"
+        self._armed = False
 
     def return_to_launch(self) -> None:
         self.rth_called = True
@@ -480,7 +505,7 @@ class _RelayFakeFlightClient:
         return self._landed
 
     def flight_mode(self) -> str:
-        return "HOLD" if self.goto_calls else "MISSION"
+        return "LAND" if self.land_calls else ("HOLD" if self.goto_calls else "MISSION")
 
     def close(self) -> None:
         return None
@@ -513,7 +538,11 @@ def test_executor_dock_to_dock_relay_and_timeout_estimation(tmp_path: Path) -> N
         instruction="Long route",
         waypoints=[
             Waypoint(lat=offset_point(home, 1000.0, 0.0).lat, lon=home.lon, alt_m=25.0),
-            Waypoint(lat=offset_point(home, 1000.0, 1000.0).lat, lon=offset_point(home, 1000.0, 1000.0).lon, alt_m=25.0),
+            Waypoint(
+                lat=offset_point(home, 1000.0, 1000.0).lat,
+                lon=offset_point(home, 1000.0, 1000.0).lon,
+                alt_m=25.0,
+            ),
         ],
     )
     assert estimate_mission_timeout_s(far_plan, home, cruise_speed_mps=5.0) > 600.0
@@ -534,10 +563,29 @@ def test_executor_dock_to_dock_relay_and_timeout_estimation(tmp_path: Path) -> N
     assert client.rth_called is False
     assert len(client.goto_calls) == 1
     assert client.goto_calls[0] == (relay_dock.lat, relay_dock.lon, 25.0)
+    assert client.land_calls == 1
     assert log.completed_waypoint_idx == 2  # 0-based index of final (3rd) waypoint
     stages = [e.stage for e in log.events]
     assert "RELAY_LANDING_COMMANDED" in stages
+    assert "RELAY_ARRIVED" in stages
+    assert "LAND_COMMANDED" in stages
+    assert "LANDED" in stages
     assert "RTH_COMMANDED" not in stages
+
+    # Relay arrival timeout still commands land() and marks mission FAILED
+    timeout_client = _RelayFakeFlightClient(arrive_at_relay=False)
+    timeout_log = execute_mission(
+        timeout_client,
+        plan,
+        safety,
+        landing_target=relay_dock,
+        poll_interval_s=0.01,
+        relay_timeout_s=0.04,
+        log_dir=tmp_path,
+    )
+    assert timeout_log.status == "FAILED"
+    assert timeout_client.land_calls == 1
+    assert "RELAY_ARRIVAL_TIMEOUT" in [e.stage for e in timeout_log.events]
 
 
 def test_executor_checkpoint_completed_waypoint_idx_on_midflight_rth(tmp_path: Path) -> None:
@@ -579,8 +627,14 @@ def test_mavsdk_client_v2_goto_camera_and_wind_override() -> None:
     uploaded_plans: list[object] = []
 
     class _FakeAction:
+        def __init__(self) -> None:
+            self.land_called = False
+
         def goto_location(self, lat: float, lon: float, abs_alt: float, yaw: float) -> None:
             recorded_goto.append((lat, lon, abs_alt, yaw))
+
+        def land(self) -> None:
+            self.land_called = True
 
     class _FakeTelemetry:
         def home(self):
@@ -645,3 +699,7 @@ def test_mavsdk_client_v2_goto_camera_and_wind_override() -> None:
     assert len(uploaded_plans) == 2
     assert uploaded_plans[0].mission_items[0].camera_action == MissionItem.CameraAction.TAKE_PHOTO
     assert uploaded_plans[1].mission_items[0].camera_action == MissionItem.CameraAction.NONE
+
+    # 4. land() forwards to MAVSDK action.land()
+    client.land()
+    assert client._action.land_called is True  # type: ignore[union-attr]

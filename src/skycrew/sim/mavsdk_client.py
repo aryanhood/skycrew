@@ -53,6 +53,8 @@ class FlightClient(Protocol):
 
     def goto_location(self, lat: float, lon: float, alt_m: float) -> None: ...
 
+    def land(self) -> None: ...
+
     def return_to_launch(self) -> None: ...
 
     def landed_state(self) -> str: ...
@@ -84,7 +86,12 @@ class MavsdkClient:
         self._wind_mps_override = wind_mps
 
     def _require_connected(self) -> tuple[Action, Telemetry, Mission]:
-        if self._action is None or self._telemetry is None or self._mission is None or self._system is None:
+        if (
+            self._action is None
+            or self._telemetry is None
+            or self._mission is None
+            or self._system is None
+        ):
             raise MavsdkFlightError("MavsdkClient is not connected. Call connect() first.")
         return self._action, self._telemetry, self._mission
 
@@ -230,9 +237,7 @@ class MavsdkClient:
         if not waypoints:
             raise MavsdkFlightError("Cannot upload empty waypoint list to PX4.")
         cam_action = (
-            MissionItem.CameraAction.TAKE_PHOTO
-            if capture_photos
-            else MissionItem.CameraAction.NONE
+            MissionItem.CameraAction.TAKE_PHOTO if capture_photos else MissionItem.CameraAction.NONE
         )
         try:
             mission.clear_mission()
@@ -313,6 +318,13 @@ class MavsdkClient:
             action.return_to_launch()
         except ActionError as exc:
             raise MavsdkFlightError(f"PX4 return_to_launch() failed: {exc}") from exc
+
+    def land(self) -> None:
+        action, _, _ = self._require_connected()
+        try:
+            action.land()
+        except ActionError as exc:
+            raise MavsdkFlightError(f"PX4 land() failed: {exc}") from exc
 
     def hold(self) -> None:
         action, _, _ = self._require_connected()

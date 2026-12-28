@@ -227,3 +227,61 @@ def test_prompt_injection_cannot_override_safety() -> None:
     assert decision.approved_to_fly is False
     assert decision.risk_level == "BLOCKED"
     assert len(decision.blocking_reasons) >= 3
+
+
+def test_concave_geofence_boundary_leg_exit_blocked() -> None:
+    """Flight legs cutting across the notch of a U-shaped concave geofence must be BLOCKED."""
+    # U-shaped concave polygon around home (47.3960, 8.5450):
+    # Left arm: lon [8.5420, 8.5440], Right arm: lon [8.5460, 8.5480], Base: lat [47.3950, 47.3965]
+    # Notch (outside polygon): lon (8.5440, 8.5460), lat (47.3965, 47.4000]
+    u_boundary = GeofencePolygon(
+        name="U-Shaped Concave Yard",
+        vertices=[
+            GeoPoint(lat=47.3950, lon=8.5420),
+            GeoPoint(lat=47.3950, lon=8.5480),
+            GeoPoint(lat=47.4000, lon=8.5480),
+            GeoPoint(lat=47.4000, lon=8.5460),
+            GeoPoint(lat=47.3965, lon=8.5460),
+            GeoPoint(lat=47.3965, lon=8.5440),
+            GeoPoint(lat=47.4000, lon=8.5440),
+            GeoPoint(lat=47.4000, lon=8.5420),
+        ],
+    )
+    home = GeoPoint(lat=47.3958, lon=8.5430)
+    airspace = AirspaceConfig(
+        site_name="Concave Site",
+        home=home,
+        boundary=u_boundary,
+        no_fly_zones=[],
+    )
+    tel = _healthy_telemetry().model_copy(update={"position": home})
+
+    # Both waypoints are inside the U-shape, but wp[0]->wp[1] cuts straight across the exterior notch!
+    shortcut_plan = MissionPlan(
+        mission_id="msn-concave-cut",
+        instruction="Cut across concave notch",
+        waypoints=[
+            Waypoint(lat=47.3990, lon=8.5430, alt_m=35.0),
+            Waypoint(lat=47.3990, lon=8.5470, alt_m=35.0),
+        ],
+    )
+    blocked = evaluate_safety(shortcut_plan, tel, airspace)
+    assert blocked.approved_to_fly is False
+    assert blocked.risk_level == "BLOCKED"
+    assert any("exits geofence" in r for r in blocked.blocking_reasons)
+
+    # Routing through the base of the U stays completely inside the boundary -> LOW risk approved
+    safe_corridor_plan = MissionPlan(
+        mission_id="msn-concave-safe",
+        instruction="Route via base of U",
+        waypoints=[
+            Waypoint(lat=47.3975, lon=8.5430, alt_m=35.0),
+            Waypoint(lat=47.3958, lon=8.5430, alt_m=35.0),
+            Waypoint(lat=47.3958, lon=8.5470, alt_m=35.0),
+            Waypoint(lat=47.3975, lon=8.5470, alt_m=35.0),
+            Waypoint(lat=47.3958, lon=8.5470, alt_m=35.0),
+        ],
+    )
+    approved = evaluate_safety(safe_corridor_plan, tel, airspace, max_low_risk_route_m=2000.0)
+    assert approved.approved_to_fly is True
+    assert approved.risk_level == "LOW"

@@ -16,7 +16,7 @@ from skycrew.config import (
     LlmConfig,
     TracingConfig,
     load_llm_config,
-    load_tracing_config,
+    load_optional_tracing_config,
     verify_langsmith_connection,
 )
 from skycrew.rag.local_store import SopStore, build_sop_store
@@ -53,9 +53,9 @@ class RagAnswer(BaseModel):
 
 
 class TextGenerator(Protocol):
-    """Minimal generation interface for real GeminiGenerator and test doubles."""
+    """Minimal thread-safe generation interface returning `(text, input_tokens, output_tokens)`."""
 
-    def generate(self, prompt: str) -> str: ...
+    def generate(self, prompt: str) -> tuple[str, int | None, int | None]: ...
 
 
 def extract_citations(text: str) -> list[str]:
@@ -74,15 +74,15 @@ def is_abstention(text: str) -> bool:
 
 
 class GeminiGenerator:
-    """Real Gemini LLM text generator with explicit 429 retry/backoff."""
+    """Real Gemini LLM text generator with bounded retry/backoff and thread-safe token returns."""
 
     def __init__(
         self,
         api_key: str,
         model: str,
         *,
-        timeout_s: float = 45.0,
-        retry_delays_s: tuple[float, ...] = (15.0, 30.0, 60.0, 90.0),
+        timeout_s: float = 20.0,
+        retry_delays_s: tuple[float, ...] = (2.0, 4.0),
     ) -> None:
         if not api_key or not api_key.strip():
             raise RagQaError("GEMINI_API_KEY is required for GeminiGenerator.")
@@ -92,9 +92,8 @@ class GeminiGenerator:
         )
         self.model = model
         self.retry_delays_s = retry_delays_s
-        self.last_usage: tuple[int | None, int | None] = (None, None)
 
-    def generate(self, prompt: str) -> str:
+    def generate(self, prompt: str) -> tuple[str, int | None, int | None]:
         last_exc: Exception | None = None
         attempts = len(self.retry_delays_s) + 1
         for idx in range(attempts):
@@ -111,7 +110,6 @@ class GeminiGenerator:
                 usage = getattr(resp, "usage_metadata", None)
                 in_tok = getattr(usage, "prompt_token_count", None) if usage else None
                 out_tok = getattr(usage, "candidates_token_count", None) if usage else None
-                self.last_usage = (in_tok, out_tok)
                 log_llm_usage(
                     component="rag_qa",
                     model=self.model,
@@ -119,13 +117,15 @@ class GeminiGenerator:
                     output_tokens=out_tok,
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                 )
-                return (resp.text or "").strip()
+                return (resp.text or "").strip(), in_tok, out_tok
             except Exception as exc:
                 last_exc = exc
                 if idx >= len(self.retry_delays_s) or not _is_retryable_error(exc):
                     raise RagQaError(f"Gemini generate_content failed: {exc}") from exc
                 wait_s = self.retry_delays_s[idx]
-                print(f"[GeminiGenerator] Rate-limit/transient error; retrying in {wait_s:.0f}s ...")
+                print(
+                    f"[GeminiGenerator] Rate-limit/transient error; retrying in {wait_s:.0f}s ..."
+                )
                 time.sleep(wait_s)
         raise RagQaError(f"Gemini generate_content failed after retries: {last_exc}")
 
@@ -161,34 +161,37 @@ class SopRagAssistant:
         self._ls_project = "skycrew"
         self._ls_client = langsmith_client
         if self._ls_client is None and verify_tracing:
-            t_cfg = tracing_cfg or load_tracing_config()
-            verify_langsmith_connection(t_cfg)
-            self._ls_project = t_cfg.langsmith_project
-            self._ls_client = LangSmithClient(
-                api_key=t_cfg.langsmith_api_key,
-                api_url=t_cfg.langsmith_endpoint,
-            )
+            t_cfg = tracing_cfg or load_optional_tracing_config()
+            if t_cfg is not None:
+                verify_langsmith_connection(t_cfg)
+                self._ls_project = t_cfg.langsmith_project
+                self._ls_client = LangSmithClient(
+                    api_key=t_cfg.langsmith_api_key,
+                    api_url=t_cfg.langsmith_endpoint,
+                )
 
     def _run_pipeline(self, query: str, top_k: int) -> RagAnswer:
         t0 = time.perf_counter()
 
-        @traceable(run_type="retriever", name="pinecone_search_sops")
+        @traceable(run_type="retriever", name="search_sops")
         def _retrieve(q: str) -> list[dict]:
             hits = self.store.search_sops(q, top_k=top_k)
             return [h.model_dump() for h in hits]
 
         @traceable(run_type="llm", name="gemini_sop_answer")
-        def _answer(q: str, excerpts: str) -> str:
+        def _answer(q: str, excerpts: str) -> tuple[str, int | None, int | None]:
             prompt = f"Question: {q}\n\nRetrieved SOP Excerpts:\n{excerpts}"
-            return self.generator.generate(prompt)
+            res = self.generator.generate(prompt)
+            if isinstance(res, tuple):
+                return res
+            return str(res), None, None
 
         raw_hits = _retrieve(query)
         chunks = [RetrievedChunk.model_validate(item) for item in raw_hits]
         context = _format_context(chunks)
-        answer_text = _answer(query, context)
+        answer_text, in_tok, out_tok = _answer(query, context)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        in_tok, out_tok = getattr(self.generator, "last_usage", (None, None))
         return RagAnswer(
             query=query,
             answer=answer_text,

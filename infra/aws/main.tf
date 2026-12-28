@@ -24,7 +24,7 @@ data "aws_subnets" "default" {
 
 resource "aws_ecr_repository" "skycrew" {
   name                 = var.name_prefix
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
 
   image_scanning_configuration {
@@ -32,14 +32,82 @@ resource "aws_ecr_repository" "skycrew" {
   }
 }
 
+resource "aws_ecr_lifecycle_policy" "skycrew" {
+  repository = aws_ecr_repository.skycrew.name
+
+  policy = jsonencode({
+    rules = [
+      {
+        rulePriority = 1
+        description  = "Expire untagged images older than 7 days"
+        selection = {
+          tagStatus   = "untagged"
+          countType   = "sinceImagePushed"
+          countUnit   = "days"
+          countNumber = 7
+        }
+        action = {
+          type = "expire"
+        }
+      },
+      {
+        rulePriority = 2
+        description  = "Keep the most recent 15 tagged SkyCrew images"
+        selection = {
+          tagStatus   = "any"
+          countType   = "imageCountMoreThan"
+          countNumber = 15
+        }
+        action = {
+          type = "expire"
+        }
+      }
+    ]
+  })
+}
+
 resource "aws_ecr_repository" "px4" {
   name                 = "${var.name_prefix}-px4"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
 
   image_scanning_configuration {
     scan_on_push = false
   }
+}
+
+resource "aws_ecr_lifecycle_policy" "px4" {
+  repository = aws_ecr_repository.px4.name
+
+  policy = jsonencode({
+    rules = [
+      {
+        rulePriority = 1
+        description  = "Expire untagged PX4 mirror images older than 7 days"
+        selection = {
+          tagStatus   = "untagged"
+          countType   = "sinceImagePushed"
+          countUnit   = "days"
+          countNumber = 7
+        }
+        action = {
+          type = "expire"
+        }
+      },
+      {
+        rulePriority = 2
+        description  = "Keep the most recent 5 PX4 mirror images"
+        selection = {
+          tagStatus   = "any"
+          countType   = "imageCountMoreThan"
+          countNumber = 5
+        }
+        action = {
+          type = "expire"
+        }
+      }
+    ]
+  })
 }
 
 # ---------------------------------------------------------------------------
@@ -58,6 +126,11 @@ resource "aws_secretsmanager_secret" "app_secrets" {
 
 resource "aws_cloudwatch_log_group" "skycrew" {
   name              = "/ecs/${var.name_prefix}"
+  retention_in_days = 7
+}
+
+resource "aws_cloudwatch_log_group" "apigw_access" {
+  name              = "/aws/apigateway/${var.name_prefix}-http-api"
   retention_in_days = 7
 }
 
@@ -120,8 +193,7 @@ resource "aws_security_group" "vpc_link" {
 
 resource "aws_security_group" "alb" {
   name        = "${var.name_prefix}-alb-sg"
-  # Kept stable to update ALB SG ingress rules in-place without SG replacement
-  description = "Allow HTTP inbound only from CloudFront origin-facing IPs."
+  description = "Allow HTTP inbound only from SkyCrew API Gateway VPC Link."
   vpc_id      = data.aws_vpc.default.id
 }
 
@@ -253,6 +325,25 @@ resource "aws_apigatewayv2_stage" "default" {
   api_id      = aws_apigatewayv2_api.skycrew.id
   name        = "$default"
   auto_deploy = true
+
+  default_route_settings {
+    throttling_burst_limit = var.api_throttling_burst_limit
+    throttling_rate_limit  = var.api_throttling_rate_limit
+  }
+
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.apigw_access.arn
+    format = jsonencode({
+      requestId        = "$context.requestId"
+      sourceIp         = "$context.identity.sourceIp"
+      requestTime      = "$context.requestTime"
+      httpMethod       = "$context.httpMethod"
+      routeKey         = "$context.routeKey"
+      status           = "$context.status"
+      responseLatency  = "$context.responseLatency"
+      integrationError = "$context.integrationErrorMessage"
+    })
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -277,11 +368,21 @@ resource "aws_ecs_task_definition" "skycrew" {
     cpu_architecture        = "X86_64"
   }
 
+  # NOTE on SQLite persistence: SKYCREW_DB_PATH defaults to /tmp/skycrew_state.db on
+  # Fargate ephemeral task storage (wiped on task replacement). Mount an EFS volume
+  # and point SKYCREW_DB_PATH / SKYCREW_LOCAL_SOP_DB to the EFS mount for durable
+  # audit ledger, mission history, and HITL checkpoints across task restarts.
   container_definitions = jsonencode([
     {
       name      = "skycrew"
       image     = "${aws_ecr_repository.skycrew.repository_url}:${var.skycrew_image_tag}"
       essential = true
+      dependsOn = [
+        {
+          containerName = "px4"
+          condition     = "HEALTHY"
+        }
+      ]
       portMappings = [
         {
           containerPort = 8000
@@ -291,6 +392,9 @@ resource "aws_ecs_task_definition" "skycrew" {
       ]
       environment = [
         { name = "MAVSDK_ADDRESS", value = "udpout://127.0.0.1:14580" },
+        { name = "SOP_STORE_BACKEND", value = var.sop_store_backend },
+        { name = "VISION_BACKEND", value = var.vision_backend },
+        { name = "SKYCREW_DB_PATH", value = var.skycrew_db_path },
         { name = "LANGSMITH_ENDPOINT", value = "https://apac.api.smith.langchain.com" },
         { name = "LANGSMITH_PROJECT", value = "skycrew" },
         { name = "PINECONE_INDEX", value = "skycrew-sops" },
@@ -321,6 +425,13 @@ resource "aws_ecs_task_definition" "skycrew" {
         { name = "PX4_SIM_MODEL", value = "sihsim_quadx" },
         { name = "PX4_NET_INTERFACE", value = "eth0" }
       ]
+      healthCheck = {
+        command     = ["CMD-SHELL", "grep -q px4 /proc/1/cmdline || exit 1"]
+        interval    = 10
+        timeout     = 5
+        retries     = 5
+        startPeriod = 15
+      }
       logConfiguration = {
         logDriver = "awslogs"
         options = {

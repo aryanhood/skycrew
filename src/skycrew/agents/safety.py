@@ -64,12 +64,8 @@ def _point_on_segment(
     return dot <= sq_len + tol
 
 
-def point_in_polygon(point: GeoPoint, vertices: list[GeoPoint]) -> bool:
-    """Return True if point is inside or on the boundary of polygon vertices."""
-    if len(vertices) < 3:
-        return False
-    poly_xy = [_to_local_xy(point, v) for v in vertices]
-    px, py = 0.0, 0.0
+def _point_in_polygon_xy(px: float, py: float, poly_xy: list[tuple[float, float]]) -> bool:
+    """Return True if 2D point (px, py) is inside or on the boundary of poly_xy."""
     inside = False
     n = len(poly_xy)
     for i in range(n):
@@ -82,6 +78,14 @@ def point_in_polygon(point: GeoPoint, vertices: list[GeoPoint]) -> bool:
             if x_intersect > px:
                 inside = not inside
     return inside
+
+
+def point_in_polygon(point: GeoPoint, vertices: list[GeoPoint]) -> bool:
+    """Return True if point is inside or on the boundary of polygon vertices."""
+    if len(vertices) < 3:
+        return False
+    poly_xy = [_to_local_xy(point, v) for v in vertices]
+    return _point_in_polygon_xy(0.0, 0.0, poly_xy)
 
 
 def _segments_intersect(
@@ -119,6 +123,80 @@ def segment_intersects_polygon(a: GeoPoint, b: GeoPoint, vertices: list[GeoPoint
     poly_xy = [_to_local_xy(origin, v) for v in vertices]
     n = len(poly_xy)
     return any(_segments_intersect(a_xy, b_xy, poly_xy[i], poly_xy[(i + 1) % n]) for i in range(n))
+
+
+def segment_within_polygon(a: GeoPoint, b: GeoPoint, vertices: list[GeoPoint]) -> bool:
+    """Return True if the entire segment a->b stays inside or on the boundary of polygon vertices.
+
+    Correctly handles concave polygons by detecting both proper edge crossings and
+    sub-segments whose midpoints leave the polygon through reflex vertices.
+    """
+    if len(vertices) < 3:
+        return False
+    origin = a
+    a_xy = (0.0, 0.0)
+    b_xy = _to_local_xy(origin, b)
+    poly_xy = [_to_local_xy(origin, v) for v in vertices]
+
+    if not _point_in_polygon_xy(a_xy[0], a_xy[1], poly_xy):
+        return False
+    if not _point_in_polygon_xy(b_xy[0], b_xy[1], poly_xy):
+        return False
+
+    dx = b_xy[0] - a_xy[0]
+    dy = b_xy[1] - a_xy[1]
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        return True
+
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    split_ts: list[float] = [0.0, 1.0]
+    n = len(poly_xy)
+    for i in range(n):
+        c = poly_xy[i]
+        d = poly_xy[(i + 1) % n]
+        o1 = _orient(a_xy, b_xy, c)
+        o2 = _orient(a_xy, b_xy, d)
+        o3 = _orient(c, d, a_xy)
+        o4 = _orient(c, d, b_xy)
+
+        # Proper crossing of a boundary edge always leaves the polygon on one side
+        if (o1 > 1e-9 and o2 < -1e-9 or o1 < -1e-9 and o2 > 1e-9) and (
+            o3 > 1e-9 and o4 < -1e-9 or o3 < -1e-9 and o4 > 1e-9
+        ):
+            return False
+
+        # Collect touching / collinear split parameters along a->b
+        ex = d[0] - c[0]
+        ey = d[1] - c[1]
+        denom = dx * ey - dy * ex
+        if abs(denom) > 1e-12:
+            t = ((c[0] - a_xy[0]) * ey - (c[1] - a_xy[1]) * ex) / denom
+            u = ((c[0] - a_xy[0]) * dy - (c[1] - a_xy[1]) * dx) / denom
+            if -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9:
+                split_ts.append(max(0.0, min(1.0, t)))
+        else:
+            for pt in (c, d):
+                if _point_on_segment(pt[0], pt[1], a_xy[0], a_xy[1], b_xy[0], b_xy[1]):
+                    t = ((pt[0] - a_xy[0]) * dx + (pt[1] - a_xy[1]) * dy) / seg_len_sq
+                    split_ts.append(max(0.0, min(1.0, t)))
+
+    split_ts.sort()
+    unique_ts: list[float] = [split_ts[0]]
+    for t in split_ts[1:]:
+        if t - unique_ts[-1] > 1e-9:
+            unique_ts.append(t)
+
+    for idx in range(len(unique_ts) - 1):
+        t_mid = 0.5 * (unique_ts[idx] + unique_ts[idx + 1])
+        mx = a_xy[0] + t_mid * dx
+        my = a_xy[1] + t_mid * dy
+        if not _point_in_polygon_xy(mx, my, poly_xy):
+            return False
+
+    return True
 
 
 def _point_to_segment_distance_m(
@@ -288,9 +366,8 @@ def evaluate_safety(
             for i, wp in enumerate(plan.waypoints)
             if not point_in_polygon(wp, airspace.boundary.vertices)
         ]
-        landing_outside = (
-            landing_target is not None
-            and not point_in_polygon(landing_target, airspace.boundary.vertices)
+        landing_outside = landing_target is not None and not point_in_polygon(
+            landing_target, airspace.boundary.vertices
         )
         _record(
             "geofence_boundary",
@@ -303,6 +380,21 @@ def evaluate_safety(
                 if landing_outside and not outside_boundary
                 else f"Waypoints {outside_boundary} outside geofence '{airspace.boundary.name}'."
             ),
+        )
+
+        boundary_leg_exits: list[str] = []
+        for idx in range(len(path_points) - 1):
+            if not segment_within_polygon(
+                path_points[idx], path_points[idx + 1], airspace.boundary.vertices
+            ):
+                boundary_leg_exits.append(f"leg[{idx}] exits '{airspace.boundary.name}'")
+        _record(
+            "geofence_boundary_legs",
+            len(boundary_leg_exits) == 0,
+            "BLOCK",
+            f"All flight legs remain inside '{airspace.boundary.name}'"
+            if not boundary_leg_exits
+            else f"Flight leg exits geofence '{airspace.boundary.name}': {', '.join(boundary_leg_exits)}.",
         )
 
         nfz_hits: list[str] = []

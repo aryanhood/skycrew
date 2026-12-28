@@ -42,8 +42,10 @@ class SkyCrewStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.db_path), check_same_thread=False, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         self._seed_default_sites()
@@ -54,6 +56,7 @@ class SkyCrewStore:
 
     def _init_schema(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute(
                 """
@@ -79,6 +82,15 @@ class SkyCrewStore:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS hitl_checkpoints (
+                    mission_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS audit_ledger (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
@@ -86,9 +98,16 @@ class SkyCrewStore:
                     mission_id TEXT,
                     actor TEXT NOT NULL,
                     detail_json TEXT NOT NULL,
-                    prev_hash TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL UNIQUE,
                     entry_hash TEXT NOT NULL
                 )
+                """
+            )
+            # Safe migration for existing tables created before UNIQUE(prev_hash)
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_ledger_prev_hash
+                ON audit_ledger(prev_hash)
                 """
             )
             self._conn.commit()
@@ -205,23 +224,25 @@ class SkyCrewStore:
         return site
 
     def add_nfz(self, site_id: str, nfz: GeofencePolygon) -> SitePreset:
-        site = self.get_site(site_id)
-        if site is None:
-            raise KeyError(f"Site '{site_id}' not found.")
-        remaining = [z for z in site.airspace.no_fly_zones if z.name != nfz.name]
-        remaining.append(nfz)
-        site.airspace.no_fly_zones = remaining
-        return self.save_site(site)
+        with self._lock:
+            site = self.get_site(site_id)
+            if site is None:
+                raise KeyError(f"Site '{site_id}' not found.")
+            remaining = [z for z in site.airspace.no_fly_zones if z.name != nfz.name]
+            remaining.append(nfz)
+            site.airspace.no_fly_zones = remaining
+            return self.save_site(site)
 
     def remove_nfz(self, site_id: str, nfz_name: str) -> SitePreset:
-        site = self.get_site(site_id)
-        if site is None:
-            raise KeyError(f"Site '{site_id}' not found.")
-        filtered = [z for z in site.airspace.no_fly_zones if z.name != nfz_name]
-        if len(filtered) == len(site.airspace.no_fly_zones):
-            raise KeyError(f"NFZ '{nfz_name}' not found on site '{site_id}'.")
-        site.airspace.no_fly_zones = filtered
-        return self.save_site(site)
+        with self._lock:
+            site = self.get_site(site_id)
+            if site is None:
+                raise KeyError(f"Site '{site_id}' not found.")
+            filtered = [z for z in site.airspace.no_fly_zones if z.name != nfz_name]
+            if len(filtered) == len(site.airspace.no_fly_zones):
+                raise KeyError(f"NFZ '{nfz_name}' not found on site '{site_id}'.")
+            site.airspace.no_fly_zones = filtered
+            return self.save_site(site)
 
     # ── Missions ───────────────────────────────────────────────────────────
 
@@ -290,6 +311,41 @@ class SkyCrewStore:
                 ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
 
+    # ── HITL Paused Mission State ──────────────────────────────────────────
+
+    def save_hitl_state(self, mission_id: str, state: dict[str, Any]) -> None:
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO hitl_checkpoints (mission_id, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(mission_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (mission_id, json.dumps(state, ensure_ascii=True), now),
+            )
+            self._conn.commit()
+
+    def get_hitl_state(self, mission_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM hitl_checkpoints WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["payload_json"])
+
+    def delete_hitl_state(self, mission_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM hitl_checkpoints WHERE mission_id = ?",
+                (mission_id,),
+            )
+            self._conn.commit()
+
     # ── Tamper-Evident Audit Ledger ────────────────────────────────────────
 
     def append_audit(
@@ -303,35 +359,41 @@ class SkyCrewStore:
         timestamp = _utc_now_iso()
         detail_json = _canonical_json(detail or {})
         with self._lock:
-            last = self._conn.execute(
-                "SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = str(last["entry_hash"]) if last is not None else GENESIS_HASH
-            entry_hash = _compute_entry_hash(
-                prev_hash,
-                timestamp,
-                event_type,
-                mission_id,
-                actor,
-                detail_json,
-            )
-            cursor = self._conn.execute(
-                """
-                INSERT INTO audit_ledger (timestamp, event_type, mission_id, actor, detail_json, prev_hash, entry_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                last = self._conn.execute(
+                    "SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = str(last["entry_hash"]) if last is not None else GENESIS_HASH
+                entry_hash = _compute_entry_hash(
+                    prev_hash,
                     timestamp,
                     event_type,
                     mission_id,
                     actor,
                     detail_json,
-                    prev_hash,
-                    entry_hash,
-                ),
-            )
-            self._conn.commit()
-            seq = int(cursor.lastrowid or 0)
+                )
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO audit_ledger (timestamp, event_type, mission_id, actor, detail_json, prev_hash, entry_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        timestamp,
+                        event_type,
+                        mission_id,
+                        actor,
+                        detail_json,
+                        prev_hash,
+                        entry_hash,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                seq = int(cursor.lastrowid or 0)
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
         return {
             "seq": seq,
             "timestamp": timestamp,

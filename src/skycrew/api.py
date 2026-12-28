@@ -33,18 +33,17 @@ from langsmith import tracing_context
 from pydantic import BaseModel, Field
 
 from skycrew import __version__
-from skycrew.agents.executor import make_simulated_obstacle_source
+from skycrew.agents.executor import execute_mission, make_simulated_obstacle_source
 from skycrew.agents.perception import PerceptionAgent, get_process_rss_mb
 from skycrew.agents.planner import PlannerAgent
 from skycrew.agents.safety import evaluate_safety
 from skycrew.config import (
     LlmConfig,
-    TracingConfig,
     load_api_config,
     load_config,
     load_executor_config,
+    load_optional_tracing_config,
     load_safety_limits,
-    load_tracing_config,
     verify_langsmith_connection,
 )
 from skycrew.exporters import (
@@ -54,14 +53,25 @@ from skycrew.exporters import (
     export_qgc_plan,
     export_ros2_nav_path,
 )
-from skycrew.graph import build_mission_graph
+from skycrew.graph import (
+    build_mission_graph,
+    build_rejected_flight_log,
+    record_flight_memory,
+)
 from skycrew.models import (
     AirspaceConfig,
     GeofencePolygon,
     GeoPoint,
     MissionPlan,
+    SafetyDecision,
     TelemetryState,
     Waypoint,
+)
+from skycrew.planning.grid import (
+    GridSurveyConfig,
+    generate_corridor_mission,
+    generate_grid_mission,
+    split_mission_by_battery,
 )
 from skycrew.rag.local_store import SopStore, build_sop_store
 from skycrew.rag.qa import RagAnswer, SopRagAssistant
@@ -73,6 +83,16 @@ from skycrew.telemetry_cost import GLOBAL_COST_TRACKER
 MISSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$"
 _MISSION_ID_RE = re.compile(MISSION_ID_PATTERN)
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
+_TERMINAL_STATUSES = frozenset(
+    {
+        "COMPLETED",
+        "AUTO_RTH_TRIGGERED",
+        "ABORTED_SAFETY",
+        "REJECTED_HITL",
+        "BLOCKED_BY_SAFETY",
+        "FAILED",
+    }
+)
 
 
 class SopQueryRequest(BaseModel):
@@ -107,6 +127,48 @@ class MissionDecisionRequest(BaseModel):
     approved: bool
 
 
+class GridMissionRequest(BaseModel):
+    mission_id: str | None = Field(
+        default=None, min_length=2, max_length=64, pattern=MISSION_ID_PATTERN
+    )
+    site_id: str | None = Field(default=None, min_length=2, max_length=64)
+    asset_id: str | None = None
+    polygon: list[GeoPoint] | None = Field(default=None, min_length=3)
+    instruction: str = Field(default="Thermal grid survey", min_length=2, max_length=1000)
+    altitude_agl_m: float = Field(default=25.0, gt=0.0, le=120.0)
+    row_spacing_m: float = Field(default=18.0, gt=0.0)
+    waypoint_spacing_m: float = Field(default=25.0, gt=0.0)
+    azimuth_deg: float = Field(default=0.0)
+    speed_mps: float = Field(default=5.0, gt=0.0, le=25.0)
+    gimbal_pitch_deg: float = Field(default=-90.0, ge=-90.0, le=30.0)
+    capture_photos: bool = True
+    split_by_battery: bool = False
+    usable_range_m: float = Field(default=2200.0, gt=0.0)
+    landing_target: GeoPoint | None = None
+    battery_pct: float = Field(default=90.0, ge=0.0, le=100.0)
+    wind_mps: float = Field(default=4.0, ge=0.0, le=50.0)
+
+
+class CorridorMissionRequest(BaseModel):
+    mission_id: str | None = Field(
+        default=None, min_length=2, max_length=64, pattern=MISSION_ID_PATTERN
+    )
+    site_id: str | None = Field(default=None, min_length=2, max_length=64)
+    asset_id: str | None = None
+    centerline: list[GeoPoint] | None = Field(default=None, min_length=2)
+    instruction: str = Field(default="Corridor linear inspection", min_length=2, max_length=1000)
+    altitude_agl_m: float = Field(default=30.0, gt=0.0, le=120.0)
+    width_offset_m: float = Field(default=0.0, ge=0.0)
+    waypoint_spacing_m: float = Field(default=30.0, gt=0.0)
+    speed_mps: float = Field(default=5.0, gt=0.0, le=25.0)
+    capture_photos: bool = True
+    split_by_battery: bool = False
+    usable_range_m: float = Field(default=2200.0, gt=0.0)
+    landing_target: GeoPoint | None = None
+    battery_pct: float = Field(default=90.0, ge=0.0, le=100.0)
+    wind_mps: float = Field(default=4.0, ge=0.0, le=50.0)
+
+
 @dataclass
 class _MissionRecord:
     mission_id: str
@@ -128,10 +190,10 @@ class _MissionRecord:
     langsmith_run_id: str | None = None
     langsmith_trace_url: str | None = None
     error: str | None = None
-    # Internal runtime objects for resuming a paused LangGraph HITL mission
+    # Internal runtime objects for active/resuming missions
+    abort_event: threading.Event = field(default_factory=threading.Event, repr=False)
     graph: Any | None = field(default=None, repr=False)
     graph_cfg: dict[str, Any] | None = field(default=None, repr=False)
-    flight_client: FlightClient | None = field(default=None, repr=False)
     ls_client: LangSmithClient | None = field(default=None, repr=False)
     ls_project: str = "skycrew"
 
@@ -224,7 +286,7 @@ def _serialize_mission(rec: _MissionRecord) -> dict[str, Any]:
 def _decode_upload(mission_id: str, image_base64: str) -> str:
     if not _MISSION_ID_RE.match(mission_id):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail="Invalid mission_id format.",
         )
     payload = image_base64.strip()
@@ -305,6 +367,8 @@ def create_app(
     missions_lock = threading.Lock()
     singletons_lock = threading.Lock()
     px4_lock = threading.Lock()
+    active_clients_lock = threading.Lock()
+    active_flight_clients: set[FlightClient] = set()
     flight_log_dir = Path(tempfile.gettempdir()) / "skycrew_flight_logs"
     flight_log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -318,19 +382,18 @@ def create_app(
         nonlocal rag_assistant
         with singletons_lock:
             if rag_assistant is None:
-                cfg = load_config(required=("llm", "langsmith"))
-                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
-                tracing_cfg = TracingConfig(
-                    langsmith_api_key=cfg.langsmith_api_key,
-                    langsmith_project=cfg.langsmith_project,
-                    langsmith_endpoint=cfg.langsmith_endpoint,
+                cfg = load_config(required=("llm",))
+                llm_cfg = LlmConfig(
+                    gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model
                 )
+                tracing_cfg = load_optional_tracing_config() if enable_tracing else None
                 store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 rag_assistant = SopRagAssistant(
                     store=store_rag,
                     llm_cfg=llm_cfg,
                     tracing_cfg=tracing_cfg,
-                    verify_tracing=True,
+                    langsmith_client=langsmith_client,
+                    verify_tracing=tracing_cfg is not None,
                 )
             return rag_assistant
 
@@ -339,7 +402,9 @@ def create_app(
         with singletons_lock:
             if planner_agent is None:
                 cfg = load_config(required=("llm",))
-                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
+                llm_cfg = LlmConfig(
+                    gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model
+                )
                 store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 planner_agent = PlannerAgent(store=store_rag, llm_cfg=llm_cfg)
             return planner_agent
@@ -349,7 +414,9 @@ def create_app(
         with singletons_lock:
             if perception_agent is None:
                 cfg = load_config(required=("llm",))
-                llm_cfg = LlmConfig(gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model)
+                llm_cfg = LlmConfig(
+                    gemini_api_key=cfg.gemini_api_key, gemini_model=cfg.gemini_model
+                )
                 store_rag = _get_sop_store(llm_cfg=llm_cfg)
                 perception_agent = PerceptionAgent(
                     store=store_rag,
@@ -363,7 +430,9 @@ def create_app(
             return None, "skycrew"
         if langsmith_client is not None:
             return langsmith_client, "skycrew"
-        tracing_cfg = load_tracing_config()
+        tracing_cfg = load_optional_tracing_config()
+        if tracing_cfg is None:
+            return None, "skycrew"
         verify_langsmith_connection(tracing_cfg)
         client = LangSmithClient(
             api_key=tracing_cfg.langsmith_api_key,
@@ -373,9 +442,21 @@ def create_app(
 
     def _make_flight_client() -> FlightClient:
         if flight_client_factory is not None:
-            return flight_client_factory()
-        exec_cfg = load_executor_config()
-        return MavsdkClient(exec_cfg.mavsdk_address)
+            client = flight_client_factory()
+        else:
+            exec_cfg = load_executor_config()
+            client = MavsdkClient(exec_cfg.mavsdk_address)
+        with active_clients_lock:
+            active_flight_clients.add(client)
+        return client
+
+    def _close_flight_client(client: FlightClient | None) -> None:
+        if client is None:
+            return
+        with active_clients_lock:
+            active_flight_clients.discard(client)
+        with contextlib.suppress(Exception):
+            client.close()
 
     def _tracing_ctx(ls_client: LangSmithClient | None, project: str, mission_id: str):
         if not enable_tracing or ls_client is None:
@@ -387,40 +468,81 @@ def create_app(
             tags=[f"mission:{mission_id}", "source:api"],
         )
 
-    def _apply_terminal_result(
+    def _build_terminal_payload(
         rec: _MissionRecord,
         result: dict[str, Any],
         ls_client: LangSmithClient | None,
         run_id: uuid.UUID,
         project_name: str,
-    ) -> None:
+    ) -> tuple[dict[str, Any], str]:
+        snapshot = _serialize_mission(rec)
         if "planner_tools" in result:
-            rec.planner_tools = result["planner_tools"]
+            snapshot["planner_tools"] = result["planner_tools"]
         if "plan" in result and result["plan"] is not None:
-            rec.plan = result["plan"].model_dump()
+            plan_obj = result["plan"]
+            snapshot["plan"] = (
+                plan_obj.model_dump() if hasattr(plan_obj, "model_dump") else plan_obj
+            )
         if "safety" in result and result["safety"] is not None:
-            rec.safety = result["safety"].model_dump()
+            safety_obj = result["safety"]
+            snapshot["safety"] = (
+                safety_obj.model_dump() if hasattr(safety_obj, "model_dump") else safety_obj
+            )
         if "flight_log" in result and result["flight_log"] is not None:
-            rec.flight_log = result["flight_log"].model_dump()
+            fl_obj = result["flight_log"]
+            snapshot["flight_log"] = (
+                fl_obj.model_dump() if hasattr(fl_obj, "model_dump") else fl_obj
+            )
         if "perception" in result and result["perception"] is not None:
-            rec.perception = result["perception"].model_dump()
-        rec.status = str(result.get("status", "COMPLETED"))
-        rec.langsmith_run_id = str(run_id)
-        rec.langsmith_trace_url = _fetch_trace_url(ls_client, run_id, project_name)
-        rec.updated_at = _utc_now_iso()
+            perc_obj = result["perception"]
+            snapshot["perception"] = (
+                perc_obj.model_dump() if hasattr(perc_obj, "model_dump") else perc_obj
+            )
+        final_status = str(result.get("status", "COMPLETED"))
+        snapshot["status"] = final_status
+        snapshot["langsmith_run_id"] = str(run_id)
+        snapshot["langsmith_trace_url"] = _fetch_trace_url(ls_client, run_id, project_name)
+        snapshot["updated_at"] = _utc_now_iso()
+        return snapshot, final_status
 
-    def _resolve_flight_airspace(site_id: str, home: GeoPoint, limits: Any) -> AirspaceConfig:
+    def _build_failed_payload(rec: _MissionRecord, err_text: str) -> dict[str, Any]:
+        snapshot = _serialize_mission(rec)
+        snapshot["status"] = "FAILED"
+        snapshot["error"] = err_text
+        snapshot["updated_at"] = _utc_now_iso()
+        return snapshot
+
+    def _resolve_flight_site_and_airspace(
+        site_id: str, home: GeoPoint, limits: Any
+    ) -> tuple[SitePreset, AirspaceConfig]:
         site = store.get_site(site_id) or store.get_active_site()
         if (
             abs(home.lat - site.airspace.home.lat) < 0.01
             and abs(home.lon - site.airspace.home.lon) < 0.01
         ):
-            return _apply_safety_limits(site.airspace, limits)
-        return _default_site_airspace(home, limits)
+            return site, _apply_safety_limits(site.airspace, limits)
+        return site, _default_site_airspace(home, limits)
+
+    def _finalize_and_evict(
+        mission_id: str,
+        serialized: dict[str, Any],
+        site_id: str,
+        audit_event: str,
+        audit_actor: str,
+        audit_detail: dict[str, Any],
+    ) -> None:
+        store.upsert_mission(serialized, site_id=site_id)
+        store.delete_hitl_state(mission_id)
+        store.append_audit(
+            audit_event,
+            mission_id=mission_id,
+            actor=audit_actor,
+            detail=audit_detail,
+        )
+        with missions_lock:
+            missions.pop(mission_id, None)
 
     def _run_mission_worker(mission_id: str) -> None:
-        flight_client: FlightClient | None = None
-        keep_client_open = False
         try:
             with missions_lock:
                 rec = missions[mission_id]
@@ -429,6 +551,7 @@ def create_app(
                 min_battery_rth = rec.min_battery_rth
                 site_id = rec.site_id
                 sim_obstacle = rec.sim_obstacle
+                abort_event = rec.abort_event
 
             print(f"[SkyCrew API] mission={mission_id} starting PLANNING", flush=True)
             limits = load_safety_limits()
@@ -436,23 +559,40 @@ def create_app(
             ls_client, ls_project = _get_langsmith()
             planner = _get_planner()
             perc = _get_perception(ls_client) if image_path else perception_agent
+            shared_memory_store = (
+                getattr(perc, "store", None) or getattr(planner, "store", None) or sop_store
+            )
 
+            # Narrow px4_lock: connect ONLY for preflight telemetry, then close immediately
+            # before Planner LLM runs or HITL pauses.
             with px4_lock:
-                flight_client = _make_flight_client()
-                print(
-                    f"[SkyCrew API] mission={mission_id} connecting to PX4 at {getattr(flight_client, 'address', 'custom')}",
-                    flush=True,
-                )
-                flight_client.connect(timeout_s=30.0)
-                home = flight_client.get_home()
-                preflight = flight_client.read_telemetry()
+                preflight_client = _make_flight_client()
+                try:
+                    print(
+                        f"[SkyCrew API] mission={mission_id} connecting to PX4 at {getattr(preflight_client, 'address', 'custom')}",
+                        flush=True,
+                    )
+                    preflight_client.connect(timeout_s=30.0)
+                    home = preflight_client.get_home()
+                    preflight = preflight_client.read_telemetry()
+                finally:
+                    _close_flight_client(preflight_client)
 
-            airspace = _resolve_flight_airspace(site_id, home, limits)
+            site, airspace = _resolve_flight_site_and_airspace(site_id, home, limits)
             obs_source = make_simulated_obstacle_source(home) if sim_obstacle else None
+
+            def _tracked_factory() -> FlightClient:
+                return _make_flight_client()
+
             graph = build_mission_graph(
                 planner_agent=planner,
-                flight_client=flight_client,
+                flight_client_factory=_tracked_factory,
                 perception_agent=perc,
+                memory_store=shared_memory_store,
+                px4_lock=px4_lock,
+                abort_signal=abort_event.is_set,
+                max_low_risk_route_m=site.max_route_m,
+                max_low_risk_waypoints=site.max_waypoints,
                 min_battery_rth_pct=rth_floor,
                 log_dir=flight_log_dir,
                 checkpointer=MemorySaver(),
@@ -473,31 +613,54 @@ def create_app(
             if image_path:
                 state_input["image_path"] = image_path
 
-            with px4_lock, _tracing_ctx(ls_client, ls_project, mission_id):
+            # Planner LLM and Perception VLM execute OUTSIDE px4_lock;
+            # executor_node acquires px4_lock ONLY for PX4 connect/execute/close.
+            with _tracing_ctx(ls_client, ls_project, mission_id):
                 result = graph.invoke(state_input, config=graph_cfg)
 
             if "__interrupt__" in result:
                 payload = result["__interrupt__"][0].value
                 trace_url = _fetch_trace_url(ls_client, run_id, ls_project)
+                plan_dump = result["plan"].model_dump() if result.get("plan") is not None else None
+                safety_dump = (
+                    result["safety"].model_dump() if result.get("safety") is not None else None
+                )
+                paused_updated_at = _utc_now_iso()
                 with missions_lock:
                     rec = missions[mission_id]
-                    if "planner_tools" in result:
-                        rec.planner_tools = result["planner_tools"]
-                    if "plan" in result and result["plan"] is not None:
-                        rec.plan = result["plan"].model_dump()
-                    if "safety" in result and result["safety"] is not None:
-                        rec.safety = result["safety"].model_dump()
-                    rec.interrupt_payload = payload
-                    rec.status = "AWAITING_APPROVAL"
-                    rec.langsmith_run_id = str(run_id)
-                    rec.langsmith_trace_url = trace_url
-                    rec.graph = graph
-                    rec.graph_cfg = graph_cfg
-                    rec.flight_client = flight_client
-                    rec.ls_client = ls_client
-                    rec.ls_project = ls_project
-                    rec.updated_at = _utc_now_iso()
                     serialized = _serialize_mission(rec)
+                if "planner_tools" in result:
+                    serialized["planner_tools"] = result["planner_tools"]
+                if plan_dump is not None:
+                    serialized["plan"] = plan_dump
+                if safety_dump is not None:
+                    serialized["safety"] = safety_dump
+                serialized["interrupt_payload"] = payload
+                serialized["status"] = "AWAITING_APPROVAL"
+                serialized["langsmith_run_id"] = str(run_id)
+                serialized["langsmith_trace_url"] = trace_url
+                serialized["updated_at"] = paused_updated_at
+
+                # Persist checkpoint & mission state to SQLite BEFORE exposing AWAITING_APPROVAL
+                store.save_hitl_state(
+                    mission_id,
+                    {
+                        "mission_id": mission_id,
+                        "site_id": site_id,
+                        "instruction": instruction,
+                        "image_path": image_path,
+                        "min_battery_rth": rth_floor,
+                        "sim_obstacle": sim_obstacle,
+                        "max_route_m": site.max_route_m,
+                        "max_waypoints": site.max_waypoints,
+                        "airspace": airspace.model_dump(),
+                        "preflight": preflight.model_dump(),
+                        "plan": plan_dump,
+                        "safety": safety_dump,
+                        "planner_tools": result.get("planner_tools"),
+                        "interrupt_payload": payload,
+                    },
+                )
                 store.upsert_mission(serialized, site_id=site_id)
                 store.append_audit(
                     "MISSION_AWAITING_APPROVAL",
@@ -508,27 +671,40 @@ def create_app(
                         "reasons": (serialized.get("safety") or {}).get("high_risk_reasons", []),
                     },
                 )
-                keep_client_open = True
+                with missions_lock:
+                    rec = missions[mission_id]
+                    if "planner_tools" in result:
+                        rec.planner_tools = result["planner_tools"]
+                    if plan_dump is not None:
+                        rec.plan = plan_dump
+                    if safety_dump is not None:
+                        rec.safety = safety_dump
+                    rec.interrupt_payload = payload
+                    rec.status = "AWAITING_APPROVAL"
+                    rec.langsmith_run_id = str(run_id)
+                    rec.langsmith_trace_url = trace_url
+                    rec.graph = graph
+                    rec.graph_cfg = graph_cfg
+                    rec.ls_client = ls_client
+                    rec.ls_project = ls_project
+                    rec.updated_at = paused_updated_at
                 print(
-                    f"[SkyCrew API] mission={mission_id} paused at AWAITING_APPROVAL",
+                    f"[SkyCrew API] mission={mission_id} paused at AWAITING_APPROVAL (PX4 closed)",
                     flush=True,
                 )
             else:
-                if flight_client is not None:
-                    with contextlib.suppress(Exception):
-                        flight_client.close()
-                    flight_client = None
                 with missions_lock:
                     rec = missions[mission_id]
-                    _apply_terminal_result(rec, result, ls_client, run_id, ls_project)
-                    serialized = _serialize_mission(rec)
-                    final_status = rec.status
-                store.upsert_mission(serialized, site_id=site_id)
-                store.append_audit(
+                    serialized, final_status = _build_terminal_payload(
+                        rec, result, ls_client, run_id, ls_project
+                    )
+                _finalize_and_evict(
+                    mission_id,
+                    serialized,
+                    site_id,
                     f"MISSION_{final_status}",
-                    mission_id=mission_id,
-                    actor="executor",
-                    detail={"status": final_status},
+                    "executor",
+                    {"status": final_status},
                 )
                 print(
                     f"[SkyCrew API] mission={mission_id} finished status={final_status}",
@@ -539,37 +715,27 @@ def create_app(
             print(f"[SkyCrew API] mission={mission_id} FAILED: {err_text}", flush=True)
             with missions_lock:
                 rec = missions[mission_id]
-                rec.status = "FAILED"
-                rec.error = err_text
-                rec.updated_at = _utc_now_iso()
-                serialized = _serialize_mission(rec)
+                serialized = _build_failed_payload(rec, err_text)
                 site_id = rec.site_id
-            store.upsert_mission(serialized, site_id=site_id)
-            store.append_audit(
+            _finalize_and_evict(
+                mission_id,
+                serialized,
+                site_id,
                 "MISSION_FAILED",
-                mission_id=mission_id,
-                actor="system",
-                detail={"error": err_text},
+                "system",
+                {"error": err_text},
             )
-        finally:
-            if flight_client is not None and not keep_client_open:
-                with contextlib.suppress(Exception):
-                    flight_client.close()
 
     def _resume_mission_worker(mission_id: str, approved: bool) -> None:
-        flight_client: FlightClient | None = None
         try:
             with missions_lock:
                 rec = missions[mission_id]
                 graph = rec.graph
                 graph_cfg = dict(rec.graph_cfg or {"configurable": {"thread_id": mission_id}})
-                flight_client = rec.flight_client
                 ls_client = rec.ls_client
                 ls_project = rec.ls_project
                 site_id = rec.site_id
-
-            if graph is None:
-                raise RuntimeError("Missing paused graph state for mission resume.")
+                abort_event = rec.abort_event
 
             resume_run_id = uuid.uuid4()
             graph_cfg["run_id"] = resume_run_id
@@ -577,28 +743,85 @@ def create_app(
                 f"[SkyCrew API] mission={mission_id} resuming HITL approved={approved}",
                 flush=True,
             )
-            with px4_lock, _tracing_ctx(ls_client, ls_project, mission_id):
-                result = graph.invoke(Command(resume=approved), config=graph_cfg)
 
-            if flight_client is not None:
-                with contextlib.suppress(Exception):
-                    flight_client.close()
-                flight_client = None
+            if graph is not None:
+                with _tracing_ctx(ls_client, ls_project, mission_id):
+                    result = graph.invoke(Command(resume=approved), config=graph_cfg)
+            else:
+                # Resuming from persisted SQLite HITL checkpoint (e.g. after server restart)
+                hitl_state = store.get_hitl_state(mission_id)
+                if hitl_state is None:
+                    raise RuntimeError("Missing persisted HITL state for mission resume.")
+                ls_client, ls_project = _get_langsmith()
+                plan = MissionPlan.model_validate(hitl_state["plan"])
+                safety = SafetyDecision.model_validate(hitl_state["safety"])
+                airspace = AirspaceConfig.model_validate(hitl_state["airspace"])
+                image_path = str(hitl_state.get("image_path") or "")
+                rth_floor = float(hitl_state.get("min_battery_rth", 30.0))
+                sim_obstacle = bool(hitl_state.get("sim_obstacle", False))
+                obs_source = make_simulated_obstacle_source(airspace.home) if sim_obstacle else None
+
+                with _tracing_ctx(ls_client, ls_project, mission_id):
+                    if not approved or not safety.approved_to_fly:
+                        flight_log = build_rejected_flight_log(plan, safety, log_dir=flight_log_dir)
+                    else:
+                        with px4_lock:
+                            fresh_client = _make_flight_client()
+                            try:
+                                fresh_client.connect(timeout_s=30.0)
+                                flight_log = execute_mission(
+                                    fresh_client,
+                                    plan,
+                                    safety,
+                                    human_approved=True,
+                                    abort_signal=abort_event.is_set,
+                                    airspace=airspace,
+                                    obstacle_source=obs_source,
+                                    min_battery_rth_pct=rth_floor,
+                                    log_dir=flight_log_dir,
+                                )
+                            finally:
+                                _close_flight_client(fresh_client)
+
+                    result = {
+                        "planner_tools": hitl_state.get("planner_tools"),
+                        "plan": plan,
+                        "safety": safety,
+                        "flight_log": flight_log,
+                        "status": flight_log.status,
+                    }
+
+                    if flight_log.status == "COMPLETED" and image_path:
+                        perc = _get_perception(ls_client)
+                        if perc is not None:
+                            perc_res = perc.inspect_image(
+                                Path(image_path),
+                                mission_id=mission_id,
+                                save_memory=True,
+                            )
+                            result["perception"] = perc_res
+                    else:
+                        mem_store = (
+                            getattr(perception_agent, "store", None)
+                            or getattr(planner_agent, "store", None)
+                            or sop_store
+                        )
+                        record_flight_memory(mem_store, plan, flight_log)
 
             with missions_lock:
                 rec = missions[mission_id]
-                _apply_terminal_result(rec, result, ls_client, resume_run_id, ls_project)
                 rec.graph = None
                 rec.graph_cfg = None
-                rec.flight_client = None
-                serialized = _serialize_mission(rec)
-                final_status = rec.status
-            store.upsert_mission(serialized, site_id=site_id)
-            store.append_audit(
+                serialized, final_status = _build_terminal_payload(
+                    rec, result, ls_client, resume_run_id, ls_project
+                )
+            _finalize_and_evict(
+                mission_id,
+                serialized,
+                site_id,
                 f"MISSION_{final_status}",
-                mission_id=mission_id,
-                actor="operator" if not approved else "executor",
-                detail={"approved": approved, "status": final_status},
+                "operator" if not approved else "executor",
+                {"approved": approved, "status": final_status},
             )
             print(
                 f"[SkyCrew API] mission={mission_id} resumed terminal status={final_status}",
@@ -609,25 +832,18 @@ def create_app(
             print(f"[SkyCrew API] mission={mission_id} resume FAILED: {err_text}", flush=True)
             with missions_lock:
                 rec = missions[mission_id]
-                rec.status = "FAILED"
-                rec.error = err_text
                 rec.graph = None
                 rec.graph_cfg = None
-                rec.flight_client = None
-                rec.updated_at = _utc_now_iso()
-                serialized = _serialize_mission(rec)
+                serialized = _build_failed_payload(rec, err_text)
                 site_id = rec.site_id
-            store.upsert_mission(serialized, site_id=site_id)
-            store.append_audit(
+            _finalize_and_evict(
+                mission_id,
+                serialized,
+                site_id,
                 "MISSION_FAILED",
-                mission_id=mission_id,
-                actor="system",
-                detail={"error": err_text},
+                "system",
+                {"error": err_text},
             )
-        finally:
-            if flight_client is not None:
-                with contextlib.suppress(Exception):
-                    flight_client.close()
 
     def require_api_key(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
@@ -643,12 +859,9 @@ def create_app(
         try:
             yield
         finally:
-            open_clients: list[FlightClient] = []
-            with missions_lock:
-                for rec in missions.values():
-                    if rec.flight_client is not None:
-                        open_clients.append(rec.flight_client)
-                        rec.flight_client = None
+            with active_clients_lock:
+                open_clients = list(active_flight_clients)
+                active_flight_clients.clear()
             for client in open_clients:
                 with contextlib.suppress(Exception):
                     client.close()
@@ -659,6 +872,8 @@ def create_app(
                     sop_store.close()
 
     app = FastAPI(title="SkyCrew Core API", version=__version__, lifespan=lifespan)
+    app.state.store = store
+    app.state.missions = missions
 
     @app.get("/")
     def service_root() -> dict[str, Any]:
@@ -701,25 +916,25 @@ def create_app(
             home = airspace.home
             site_id = site.site_id
         else:
-            active_site = store.get_active_site()
+            site = store.get_active_site()
             if req.home_lat is None and req.home_lon is None:
-                airspace = _apply_safety_limits(active_site.airspace, limits)
+                airspace = _apply_safety_limits(site.airspace, limits)
                 home = airspace.home
-                site_id = active_site.site_id
+                site_id = site.site_id
             else:
                 home = GeoPoint(
-                    lat=req.home_lat if req.home_lat is not None else active_site.airspace.home.lat,
-                    lon=req.home_lon if req.home_lon is not None else active_site.airspace.home.lon,
+                    lat=req.home_lat if req.home_lat is not None else site.airspace.home.lat,
+                    lon=req.home_lon if req.home_lon is not None else site.airspace.home.lon,
                 )
                 if (
-                    abs(home.lat - active_site.airspace.home.lat) < 0.01
-                    and abs(home.lon - active_site.airspace.home.lon) < 0.01
+                    abs(home.lat - site.airspace.home.lat) < 0.01
+                    and abs(home.lon - site.airspace.home.lon) < 0.01
                 ):
-                    airspace = _apply_safety_limits(active_site.airspace, limits)
-                    site_id = active_site.site_id
+                    airspace = _apply_safety_limits(site.airspace, limits)
+                    site_id = site.site_id
                 else:
                     airspace = _default_site_airspace(home, limits)
-                    site_id = active_site.site_id
+                    site_id = site.site_id
 
         telemetry = TelemetryState(
             position=home,
@@ -735,7 +950,13 @@ def create_app(
             instruction=req.instruction,
             home=home,
         )
-        safety = evaluate_safety(plan, telemetry, airspace)
+        safety = evaluate_safety(
+            plan,
+            telemetry,
+            airspace,
+            max_low_risk_route_m=site.max_route_m,
+            max_low_risk_waypoints=site.max_waypoints,
+        )
         store.append_audit(
             "PLAN_CHECKED",
             mission_id=mission_id,
@@ -750,6 +971,325 @@ def create_app(
             "safety": safety.model_dump(),
         }
 
+    def _resolve_site_or_404(site_id: str | None) -> SitePreset:
+        if site_id is not None:
+            site = store.get_site(site_id)
+            if site is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Site '{site_id}' not found.",
+                )
+            return site
+        return store.get_active_site()
+
+    def _check_mission_id_unique(mission_id: str) -> None:
+        with missions_lock:
+            if mission_id in missions or store.get_mission(mission_id) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Mission '{mission_id}' already exists.",
+                )
+
+    @app.post("/missions/grid", dependencies=[Depends(require_api_key)])
+    def plan_grid_mission(req: GridMissionRequest) -> dict[str, Any]:
+        """Zero-LLM deterministic lawnmower thermal grid planner persisted for KMZ/QGC export."""
+        site = _resolve_site_or_404(req.site_id)
+        limits = load_safety_limits()
+        airspace = _apply_safety_limits(site.airspace, limits)
+
+        polygon = req.polygon
+        if polygon is None and req.asset_id:
+            asset = next((a for a in site.named_assets if a.asset_id == req.asset_id), None)
+            if asset is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Asset '{req.asset_id}' not found on site '{site.site_id}'.",
+                )
+            polygon = asset.polygon
+        if not polygon or len(polygon) < 3:
+            raise HTTPException(
+                status_code=422,
+                detail="Either `polygon` (>= 3 vertices) or a valid `asset_id` with a polygon is required.",
+            )
+
+        mission_id = req.mission_id or f"grid-{uuid.uuid4().hex[:8]}"
+        _check_mission_id_unique(mission_id)
+
+        grid_cfg = GridSurveyConfig(
+            polygon=polygon,
+            altitude_agl_m=req.altitude_agl_m,
+            row_spacing_m=req.row_spacing_m,
+            waypoint_spacing_m=req.waypoint_spacing_m,
+            azimuth_deg=req.azimuth_deg,
+            speed_mps=req.speed_mps,
+            gimbal_pitch_deg=req.gimbal_pitch_deg,
+            capture_photos=req.capture_photos,
+        )
+        grid_res = generate_grid_mission(
+            grid_cfg, mission_id=mission_id, instruction=req.instruction
+        )
+        plan: MissionPlan = grid_res["plan"]
+        telemetry = TelemetryState(
+            position=airspace.home,
+            alt_m=0.0,
+            battery_pct=req.battery_pct,
+            wind_mps=req.wind_mps,
+            gps_fix=True,
+            link_ok=True,
+        )
+        safety = evaluate_safety(
+            plan,
+            telemetry,
+            airspace,
+            max_low_risk_route_m=site.max_route_m,
+            max_low_risk_waypoints=site.max_waypoints,
+            landing_target=req.landing_target,
+        )
+
+        legs_payload: list[dict[str, Any]] | None = None
+        if req.split_by_battery:
+            try:
+                split_legs = split_mission_by_battery(
+                    plan.waypoints,
+                    home=airspace.home,
+                    usable_range_m=req.usable_range_m,
+                    landing_target=req.landing_target,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=str(exc),
+                ) from exc
+            legs_payload = []
+            now_leg = _utc_now_iso()
+            for idx, leg_wps in enumerate(split_legs):
+                leg_id = f"{mission_id}-leg-{idx + 1}"
+                leg_plan = MissionPlan(
+                    mission_id=leg_id,
+                    instruction=f"{req.instruction} (Leg {idx + 1}/{len(split_legs)})",
+                    waypoints=leg_wps,
+                    sop_citations=[],
+                    rationale=f"Battery-split leg {idx + 1} of {len(split_legs)} for {mission_id}.",
+                )
+                store.upsert_mission(
+                    {
+                        "mission_id": leg_id,
+                        "site_id": site.site_id,
+                        "instruction": leg_plan.instruction,
+                        "status": "PLANNED",
+                        "created_at": now_leg,
+                        "updated_at": now_leg,
+                        "plan": leg_plan.model_dump(),
+                        "safety": safety.model_dump(),
+                    },
+                    site_id=site.site_id,
+                )
+                legs_payload.append(
+                    {
+                        "leg_index": idx,
+                        "mission_id": leg_id,
+                        "waypoints_count": len(leg_wps),
+                        "waypoints": [wp.model_dump() for wp in leg_wps],
+                        "export_kmz_url": f"/missions/{leg_id}/export/kmz",
+                    }
+                )
+
+        now = _utc_now_iso()
+        mission_record = {
+            "mission_id": mission_id,
+            "site_id": site.site_id,
+            "instruction": req.instruction,
+            "status": "PLANNED",
+            "created_at": now,
+            "updated_at": now,
+            "sim_obstacle": False,
+            "planner_tools": [],
+            "plan": plan.model_dump(),
+            "safety": safety.model_dump(),
+        }
+        store.upsert_mission(mission_record, site_id=site.site_id)
+        store.append_audit(
+            "GRID_MISSION_PLANNED",
+            mission_id=mission_id,
+            actor="grid_planner",
+            detail={
+                "site_id": site.site_id,
+                "waypoints_count": len(plan.waypoints),
+                "rows_count": grid_res["rows_count"],
+                "split_legs": len(legs_payload) if legs_payload is not None else 0,
+                "risk_level": safety.risk_level,
+            },
+        )
+        return {
+            "mission_id": mission_id,
+            "site_id": site.site_id,
+            "status": "PLANNED",
+            "plan": plan.model_dump(),
+            "safety": safety.model_dump(),
+            "rows_count": grid_res["rows_count"],
+            "total_distance_m": grid_res["total_distance_m"],
+            "estimated_flight_time_s": grid_res["estimated_flight_time_s"],
+            "estimated_photo_count": grid_res["estimated_photo_count"],
+            "estimated_gsd_cm_px": grid_res["estimated_gsd_cm_px"],
+            "legs": legs_payload,
+            "export_urls": {
+                "kmz": f"/missions/{mission_id}/export/kmz",
+                "qgc": f"/missions/{mission_id}/export/qgc",
+                "wpl": f"/missions/{mission_id}/export/wpl",
+                "geojson": f"/missions/{mission_id}/export/geojson",
+                "ros2": f"/missions/{mission_id}/export/ros2",
+            },
+        }
+
+    @app.post("/missions/corridor", dependencies=[Depends(require_api_key)])
+    def plan_corridor_mission(req: CorridorMissionRequest) -> dict[str, Any]:
+        """Zero-LLM deterministic linear corridor planner persisted for KMZ/QGC export."""
+        site = _resolve_site_or_404(req.site_id)
+        limits = load_safety_limits()
+        airspace = _apply_safety_limits(site.airspace, limits)
+
+        centerline = req.centerline
+        if centerline is None and req.asset_id:
+            asset = next((a for a in site.named_assets if a.asset_id == req.asset_id), None)
+            if asset is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Asset '{req.asset_id}' not found on site '{site.site_id}'.",
+                )
+            centerline = asset.polygon
+        if not centerline or len(centerline) < 2:
+            raise HTTPException(
+                status_code=422,
+                detail="Either `centerline` (>= 2 coordinates) or a valid `asset_id` with coordinates is required.",
+            )
+
+        mission_id = req.mission_id or f"corr-{uuid.uuid4().hex[:8]}"
+        _check_mission_id_unique(mission_id)
+
+        corr_res = generate_corridor_mission(
+            centerline,
+            altitude_agl_m=req.altitude_agl_m,
+            width_offset_m=req.width_offset_m,
+            mission_id=mission_id,
+            waypoint_spacing_m=req.waypoint_spacing_m,
+            speed_mps=req.speed_mps,
+            capture_photos=req.capture_photos,
+            instruction=req.instruction,
+        )
+        plan: MissionPlan = corr_res["plan"]
+        telemetry = TelemetryState(
+            position=airspace.home,
+            alt_m=0.0,
+            battery_pct=req.battery_pct,
+            wind_mps=req.wind_mps,
+            gps_fix=True,
+            link_ok=True,
+        )
+        safety = evaluate_safety(
+            plan,
+            telemetry,
+            airspace,
+            max_low_risk_route_m=site.max_route_m,
+            max_low_risk_waypoints=site.max_waypoints,
+            landing_target=req.landing_target,
+        )
+
+        legs_payload: list[dict[str, Any]] | None = None
+        if req.split_by_battery:
+            try:
+                split_legs = split_mission_by_battery(
+                    plan.waypoints,
+                    home=airspace.home,
+                    usable_range_m=req.usable_range_m,
+                    landing_target=req.landing_target,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=str(exc),
+                ) from exc
+            legs_payload = []
+            now_leg = _utc_now_iso()
+            for idx, leg_wps in enumerate(split_legs):
+                leg_id = f"{mission_id}-leg-{idx + 1}"
+                leg_plan = MissionPlan(
+                    mission_id=leg_id,
+                    instruction=f"{req.instruction} (Leg {idx + 1}/{len(split_legs)})",
+                    waypoints=leg_wps,
+                    sop_citations=[],
+                    rationale=f"Battery-split leg {idx + 1} of {len(split_legs)} for {mission_id}.",
+                )
+                store.upsert_mission(
+                    {
+                        "mission_id": leg_id,
+                        "site_id": site.site_id,
+                        "instruction": leg_plan.instruction,
+                        "status": "PLANNED",
+                        "created_at": now_leg,
+                        "updated_at": now_leg,
+                        "plan": leg_plan.model_dump(),
+                        "safety": safety.model_dump(),
+                    },
+                    site_id=site.site_id,
+                )
+                legs_payload.append(
+                    {
+                        "leg_index": idx,
+                        "mission_id": leg_id,
+                        "waypoints_count": len(leg_wps),
+                        "waypoints": [wp.model_dump() for wp in leg_wps],
+                        "export_kmz_url": f"/missions/{leg_id}/export/kmz",
+                    }
+                )
+
+        now = _utc_now_iso()
+        mission_record = {
+            "mission_id": mission_id,
+            "site_id": site.site_id,
+            "instruction": req.instruction,
+            "status": "PLANNED",
+            "created_at": now,
+            "updated_at": now,
+            "sim_obstacle": False,
+            "planner_tools": [],
+            "plan": plan.model_dump(),
+            "safety": safety.model_dump(),
+        }
+        store.upsert_mission(mission_record, site_id=site.site_id)
+        store.append_audit(
+            "CORRIDOR_MISSION_PLANNED",
+            mission_id=mission_id,
+            actor="corridor_planner",
+            detail={
+                "site_id": site.site_id,
+                "waypoints_count": len(plan.waypoints),
+                "passes": corr_res["passes"],
+                "split_legs": len(legs_payload) if legs_payload is not None else 0,
+                "risk_level": safety.risk_level,
+            },
+        )
+        return {
+            "mission_id": mission_id,
+            "site_id": site.site_id,
+            "status": "PLANNED",
+            "plan": plan.model_dump(),
+            "safety": safety.model_dump(),
+            "passes": corr_res["passes"],
+            "width_offset_m": corr_res["width_offset_m"],
+            "total_distance_m": corr_res["total_distance_m"],
+            "estimated_flight_time_s": corr_res["estimated_flight_time_s"],
+            "estimated_photo_count": corr_res["estimated_photo_count"],
+            "estimated_gsd_cm_px": corr_res["estimated_gsd_cm_px"],
+            "legs": legs_payload,
+            "export_urls": {
+                "kmz": f"/missions/{mission_id}/export/kmz",
+                "qgc": f"/missions/{mission_id}/export/qgc",
+                "wpl": f"/missions/{mission_id}/export/wpl",
+                "geojson": f"/missions/{mission_id}/export/geojson",
+                "ros2": f"/missions/{mission_id}/export/ros2",
+            },
+        }
+
     @app.get("/missions", dependencies=[Depends(require_api_key)])
     def list_missions(
         limit: int = Query(default=50, ge=1, le=200),
@@ -761,7 +1301,9 @@ def create_app(
                 if site_id and rec.site_id != site_id:
                     continue
                 persisted[rec.mission_id] = _serialize_mission(rec)
-        ordered = sorted(persisted.values(), key=lambda m: str(m.get("created_at", "")), reverse=True)
+        ordered = sorted(
+            persisted.values(), key=lambda m: str(m.get("created_at", "")), reverse=True
+        )
         return ordered[:limit]
 
     @app.post(
@@ -770,21 +1312,15 @@ def create_app(
         dependencies=[Depends(require_api_key)],
     )
     def start_mission(req: StartMissionRequest) -> dict[str, Any]:
-        if req.site_id is not None:
-            site = store.get_site(req.site_id)
-            if site is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Site '{req.site_id}' not found.",
-                )
-        else:
-            site = store.get_active_site()
+        site = _resolve_site_or_404(req.site_id)
 
         mission_id = req.mission_id or f"msn-{uuid.uuid4().hex[:8]}"
-        image_path = _decode_upload(mission_id, req.image_base64) if req.image_base64 is not None else ""
+        image_path = (
+            _decode_upload(mission_id, req.image_base64) if req.image_base64 is not None else ""
+        )
         now = _utc_now_iso()
         with missions_lock:
-            if mission_id in missions:
+            if mission_id in missions or store.get_mission(mission_id) is not None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Mission '{mission_id}' already exists.",
@@ -850,10 +1386,40 @@ def create_app(
         with missions_lock:
             rec = missions.get(mission_id)
             if rec is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Mission '{mission_id}' not found.",
+                persisted = store.get_mission(mission_id)
+                if persisted is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Mission '{mission_id}' not found.",
+                    )
+                persisted_status = str(persisted.get("status") or "UNKNOWN")
+                if persisted_status != "AWAITING_APPROVAL":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Mission '{mission_id}' is in status '{persisted_status}', not 'AWAITING_APPROVAL'.",
+                    )
+                hitl_state = store.get_hitl_state(mission_id)
+                if hitl_state is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Mission '{mission_id}' is missing persisted HITL checkpoint state.",
+                    )
+                rec = _MissionRecord(
+                    mission_id=mission_id,
+                    site_id=str(persisted.get("site_id") or "px4_sitl_yard"),
+                    instruction=str(persisted.get("instruction") or ""),
+                    status="AWAITING_APPROVAL",
+                    created_at=str(persisted.get("created_at") or _utc_now_iso()),
+                    updated_at=str(persisted.get("updated_at") or _utc_now_iso()),
+                    image_path=str(hitl_state.get("image_path") or ""),
+                    min_battery_rth=hitl_state.get("min_battery_rth"),
+                    sim_obstacle=bool(hitl_state.get("sim_obstacle", False)),
+                    planner_tools=persisted.get("planner_tools"),
+                    plan=persisted.get("plan"),
+                    safety=persisted.get("safety"),
+                    interrupt_payload=persisted.get("interrupt_payload"),
                 )
+                missions[mission_id] = rec
             if rec.status != "AWAITING_APPROVAL":
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -886,11 +1452,103 @@ def create_app(
             "poll_url": f"/missions/{mission_id}",
         }
 
+    @app.post(
+        "/missions/{mission_id}/abort",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_api_key)],
+    )
+    def abort_mission(mission_id: str) -> dict[str, Any]:
+        """Trigger mid-flight operator abort (sets per-mission abort_signal Event)."""
+        spawn_reject = False
+        with missions_lock:
+            rec = missions.get(mission_id)
+            if rec is None:
+                persisted = store.get_mission(mission_id)
+                if persisted is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Mission '{mission_id}' not found.",
+                    )
+                persisted_status = str(persisted.get("status") or "UNKNOWN")
+                if persisted_status in _TERMINAL_STATUSES:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Mission '{mission_id}' is already in terminal status '{persisted_status}'.",
+                    )
+                if persisted_status == "AWAITING_APPROVAL":
+                    hitl_state = store.get_hitl_state(mission_id)
+                    rec = _MissionRecord(
+                        mission_id=mission_id,
+                        site_id=str(persisted.get("site_id") or "px4_sitl_yard"),
+                        instruction=str(persisted.get("instruction") or ""),
+                        status="REJECTING",
+                        created_at=str(persisted.get("created_at") or _utc_now_iso()),
+                        updated_at=_utc_now_iso(),
+                        image_path=str((hitl_state or {}).get("image_path") or ""),
+                        planner_tools=persisted.get("planner_tools"),
+                        plan=persisted.get("plan"),
+                        safety=persisted.get("safety"),
+                        interrupt_payload=persisted.get("interrupt_payload"),
+                        human_approved=False,
+                    )
+                    rec.abort_event.set()
+                    missions[mission_id] = rec
+                    serialized = _serialize_mission(rec)
+                    site_id = rec.site_id
+                    current_status = rec.status
+                    spawn_reject = True
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Mission '{mission_id}' cannot be aborted from status '{persisted_status}'.",
+                    )
+            else:
+                if rec.status in _TERMINAL_STATUSES:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Mission '{mission_id}' is already in terminal status '{rec.status}'.",
+                    )
+                rec.abort_event.set()
+                if rec.status == "AWAITING_APPROVAL":
+                    rec.human_approved = False
+                    rec.status = "REJECTING"
+                    rec.updated_at = _utc_now_iso()
+                    spawn_reject = True
+                serialized = _serialize_mission(rec)
+                site_id = rec.site_id
+                current_status = rec.status
+
+        if spawn_reject:
+            store.upsert_mission(serialized, site_id=site_id)
+        store.append_audit(
+            "MISSION_ABORT_REQUESTED",
+            mission_id=mission_id,
+            actor="operator",
+            detail={"status": current_status},
+        )
+        if spawn_reject:
+            worker = threading.Thread(
+                target=_resume_mission_worker,
+                args=(mission_id, False),
+                name=f"skycrew-abort-{mission_id}",
+                daemon=True,
+            )
+            worker.start()
+
+        return {
+            "mission_id": mission_id,
+            "status": current_status,
+            "abort_requested": True,
+            "poll_url": f"/missions/{mission_id}",
+        }
+
     @app.get("/missions/{mission_id}/export/{fmt}", dependencies=[Depends(require_api_key)])
     def export_mission(mission_id: str, fmt: str) -> Any:
         with missions_lock:
             rec = missions.get(mission_id)
-            mission_data = _serialize_mission(rec) if rec is not None else store.get_mission(mission_id)
+            mission_data = (
+                _serialize_mission(rec) if rec is not None else store.get_mission(mission_id)
+            )
         if mission_data is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
