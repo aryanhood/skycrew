@@ -4,7 +4,10 @@
 
 Flight engine of the [SkyCrew](https://github.com/aryanhood/aryanhood-skycrew-platform) platform. Turns an operator request into a safe, approved drone mission.
 
-![PX4 mission demo](docs/demo.gif)
+<p>
+  <img src="docs/screenshots/live_mission_grid.png" width="49%" alt="Mission planning and thermal grid execution" />
+  <img src="docs/screenshots/preflight_audit.png" width="49%" alt="Preflight safety gates and audit log" />
+</p>
 
 ## Features
 
